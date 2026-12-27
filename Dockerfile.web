@@ -1,8 +1,8 @@
 # Stage 1: Build
 FROM node:20-alpine AS builder
 WORKDIR /build
-COPY services/web-ui/package.json ./
-RUN npm install
+COPY services/web-ui/package.json services/web-ui/package-lock.json ./
+RUN npm ci
 COPY services/web-ui/ .
 RUN npm run build
 

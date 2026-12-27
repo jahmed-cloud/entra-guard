@@ -1,0 +1,11 @@
+# Keeps secrets, history and host-built files out of the build context.
+.git
+.github
+.env
+.env.*
+**/node_modules
+**/dist
+**/__pycache__
+**/.pytest_cache
+**/tests
+docs

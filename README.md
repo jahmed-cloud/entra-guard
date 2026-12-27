@@ -1,3 +1,5 @@
+<img src="docs/images/icon.svg" alt="EntraGuard icon" width="72">
+
 # EntraGuard — Azure Identity Security Posture Management
 
 > **Continuously assess, monitor, and harden your Microsoft Entra ID tenant against 122 security checks — with step-by-step remediation, compliance mapping, and real-time dashboards.**
@@ -6,9 +8,19 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-linux%2Famd64%20%7C%20linux%2Farm64-lightgrey)](https://hub.docker.com/r/jahmed22/entra-guard-api)
 
+[![Deploy to Azure](https://aka.ms/deploytoazurebutton)](https://portal.azure.com/#create/Microsoft.Template/uri/https%3A%2F%2Fraw.githubusercontent.com%2Fjahmed-cloud%2Fentra-guard%2Fmain%2Fdeploy%2Fazure%2Fazuredeploy.json)
+
 ![EntraGuard dashboard showing posture score, findings by severity and domain, and trends](docs/images/dashboard.png)
 
 <sub>Screenshots use sample data for a fictional tenant (contoso.com).</sub>
+
+---
+
+## Notice
+
+- **Fair use of names.** EntraGuard is an independent project, not affiliated with or endorsed by Microsoft. The names Microsoft, Entra and Azure belong to Microsoft and are used under fair use, only to describe what this tool works with.
+- **Project status.** EntraGuard is not under active development. It works and you are welcome to use it, but updates and replies may be slow.
+- **Contact.** For anything you need, including questions about the name or its use, email [iam@jahmed.cloud](mailto:iam@jahmed.cloud).
 
 ---
 
@@ -19,6 +31,7 @@
 - [Features](#features)
 - [Architecture](#architecture)
 - [Quick Start](#quick-start)
+- [Deploy to Azure](#deploy-to-azure)
 - [Docker Deployment](#docker-deployment)
 - [Configuration & Environment Variables](#configuration--environment-variables)
 - [Azure App Registration Setup](#azure-app-registration-setup)
@@ -27,7 +40,6 @@
 - [Check Catalogue](#check-catalogue)
 - [Adding Custom Checks](#adding-custom-checks)
 - [Finding Inventory & Management](#finding-inventory--management)
-- [Notifications & Integrations](#notifications--integrations)
 - [Compliance Framework Mappings](#compliance-framework-mappings)
 - [Troubleshooting](#troubleshooting)
 - [FAQ](#faq)
@@ -238,7 +250,7 @@ LOCAL_ADMIN_PASSWORD=your-admin-password
 APP_BASE_URL=http://your-server-ip:3000
 ```
 
-Every variable is documented in [`.env.example`](.env.example). Set `EG_VERSION=v2.5.1` to pin an image version instead of `latest`.
+Every variable is documented in [`.env.example`](.env.example). Set `EG_VERSION=v2.6.0` to pin an image version instead of `latest`.
 
 ### 4. Pull and start
 
@@ -254,16 +266,26 @@ Navigate to **http://localhost:3000**, log in with your `LOCAL_ADMIN_USERNAME` /
 
 ---
 
+## Deploy to Azure
+
+[![Deploy to Azure](https://aka.ms/deploytoazurebutton)](https://portal.azure.com/#create/Microsoft.Template/uri/https%3A%2F%2Fraw.githubusercontent.com%2Fjahmed-cloud%2Fentra-guard%2Fmain%2Fdeploy%2Fazure%2Fazuredeploy.json)
+
+Creates one VM running the published images, with automatic HTTPS and access limited to your IP address. Azure charges apply while it exists. Read [`deploy/azure/README.md`](deploy/azure/README.md) first: it lists what to have ready, the costs and how to remove it.
+
+---
+
 ## Docker Deployment
 
-### Images on Docker Hub
+### Published images
 
 | Image | Tags | Size |
 |-------|------|------|
-| `jahmed22/entra-guard-api` | `latest`, `v2.5.1` | ~600 MB |
-| `jahmed22/entra-guard-ui` | `latest`, `v2.5.1` | ~50 MB |
-| `jahmed22/entra-guard-worker` | `latest`, `v2.5.1` | ~530 MB |
-| `jahmed22/entra-guard-scheduler` | `latest`, `v2.5.1` | ~530 MB |
+| `jahmed22/entra-guard-api` | `latest`, `v2.6.0` | ~600 MB |
+| `jahmed22/entra-guard-ui` | `latest`, `v2.6.0` | ~50 MB |
+| `jahmed22/entra-guard-worker` | `latest`, `v2.6.0` | ~530 MB |
+| `jahmed22/entra-guard-scheduler` | `latest`, `v2.6.0` | ~530 MB |
+
+The same images are on GitHub Container Registry as `ghcr.io/jahmed-cloud/entra-guard-{api,ui,worker,scheduler}`. To use them, set `EG_REGISTRY=ghcr.io/jahmed-cloud` in `.env`.
 
 All images are multi-arch: **linux/amd64** and **linux/arm64** (Raspberry Pi 4/5, Apple Silicon, DietPi).
 
@@ -296,16 +318,7 @@ docker compose up -d
 
 ### Multi-arch build (for maintainers)
 
-Each image has its own Dockerfile. Build and push all four as multi-arch manifests (`linux/amd64` + `linux/arm64`) with `docker buildx`:
-
-```bash
-VERSION=v2.5.1
-for pair in api:Dockerfile.api worker:Dockerfile.engine scheduler:Dockerfile.scheduler ui:Dockerfile.web; do
-  name=${pair%%:*}; file=${pair#*:}
-  docker buildx build --platform linux/amd64,linux/arm64 -f "$file" \
-    -t "jahmed22/entra-guard-$name:$VERSION" -t "jahmed22/entra-guard-$name:latest" --push .
-done
-```
+Pushing a version tag (`git tag v2.6.0 && git push origin v2.6.0`) runs [`release.yml`](.github/workflows/release.yml): it runs the tests, then builds all four images for `linux/amd64` and `linux/arm64` and publishes them to GHCR. [`docs/RELEASING.md`](docs/RELEASING.md) covers copying them to Docker Hub.
 
 The scheduler must be built from `Dockerfile.scheduler` (Celery beat). Images up to `v2.3.1` built it from the worker Dockerfile, so the daily scan never ran; `docker-compose.example.yml` sets the scheduler `command:` explicitly to cover those older tags.
 
@@ -360,24 +373,6 @@ The scheduler must be built from `Dockerfile.scheduler` (Celery beat). Images up
 | `POSTGRES_DB` | `cspm` | Database name |
 | `POSTGRES_USER` | `cspm_user` | Database user |
 
-### Email Alerts
-
-| Variable | Description |
-|----------|-------------|
-| `SMTP_HOST` | SMTP server hostname (e.g. `mail.yourdomain.com`) |
-| `SMTP_PORT` | SMTP port (`587` for STARTTLS, `465` for SSL) |
-| `SMTP_USER` | SMTP username / From address |
-| `SMTP_PASSWORD` | SMTP password |
-| `ALERT_EMAIL` | Recipient address for Critical finding alerts |
-
-### Notifications
-
-| Variable | Description |
-|----------|-------------|
-| `TEAMS_WEBHOOK_URL` | Microsoft Teams incoming webhook URL |
-| `SLACK_WEBHOOK_URL` | Slack incoming webhook URL |
-| `PAGERDUTY_ROUTING_KEY` | PagerDuty Events API v2 routing key |
-
 ### Break Glass
 
 | Variable | Description |
@@ -388,11 +383,11 @@ The scheduler must be built from `Dockerfile.scheduler` (Celery beat). Images up
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `SCAN_SCHEDULE_CRON` | `0 6 * * *` | Cron expression for scheduled scans (default: 6 AM UTC daily) |
-| `CELERY_CONCURRENCY` | `2` | Number of parallel Celery workers |
+| `SCAN_SCHEDULE_CRON` | `0 6 * * *` | Cron expression for scheduled scans (UTC; default: daily at 06:00) |
+| `CELERY_CONCURRENCY` | `2` | Scans the worker can run at the same time (1–16) |
 | `LOG_LEVEL` | `info` | Log verbosity: `debug`, `info`, `warning`, `error` |
 
-> **Environment variable visibility:** Variables defined in `.env` are **not** automatically passed into containers — they must be explicitly listed in the `environment:` block of each service in `docker-compose.yml`. Missing declarations are the most common cause of auth failures and missing notifications.
+> **Environment variable visibility:** Variables defined in `.env` are **not** automatically passed into containers — they must be explicitly listed in the `environment:` block of each service in `docker-compose.yml`. Missing declarations are the most common cause of auth failures.
 
 ---
 
@@ -720,46 +715,6 @@ WHERE scan_run_id NOT IN (
 
 ---
 
-## Notifications & Integrations
-
-### Email alerts
-
-Set `SMTP_*` and `ALERT_EMAIL` in `.env` and ensure they are declared in the `api` service environment block. Alerts fire when a completed scan finds new Critical findings.
-
-### Microsoft Teams
-
-1. In Teams, go to a channel → **Manage channel → Connectors → Incoming Webhook**
-2. Copy the webhook URL
-3. Set `TEAMS_WEBHOOK_URL=<url>` in `.env`
-
-EntraGuard posts a summary card after each scan with critical and high finding counts and a link to the dashboard.
-
-### Slack
-
-1. Go to https://api.slack.com/apps → **Create app → Incoming Webhooks → Add New Webhook**
-2. Copy the webhook URL
-3. Set `SLACK_WEBHOOK_URL=<url>` in `.env`
-
-### Webhook payload format
-
-```json
-{
-  "scan_id": "uuid",
-  "completed_at": "2026-06-14T10:00:00Z",
-  "tenant": "My Azure Tenant",
-  "checks_total": 122,
-  "checks_failed": 43,
-  "critical": 6,
-  "high": 28,
-  "medium": 7,
-  "low": 2,
-  "score": 62,
-  "dashboard_url": "http://your-server:3000"
-}
-```
-
----
-
 ## Compliance Framework Mappings
 
 | Framework | Domains Covered |
@@ -890,9 +845,6 @@ No. EntraGuard runs entirely on your own infrastructure. All findings and scan d
 docker exec entra-guard-db pg_dump -U cspm_user cspm > backup-$(date +%Y%m%d).sql
 ```
 
-**Why aren't my SMTP/Teams/Slack settings working?**
-They must be declared in the `environment:` block of the `api` service in `docker-compose.yml` — not just in `.env`. Refer to the full `docker-compose.yml` in the Quick Start section.
-
 **Can I disable authentication for local dev?**
 Yes. Set `AUTH_ENABLED=false` in `.env` (and declare it in the `api` environment block). Do not do this in production.
 
@@ -900,16 +852,7 @@ Yes. Set `AUTH_ENABLED=false` in `.env` (and declare it in the `api` environment
 
 ## Roadmap
 
-| Version | Planned Features |
-|---------|----------------|
-| v2.1 | PDF/Excel report export, email alert on new Critical findings ✅ |
-| v2.2 | Microsoft Teams and Slack scan summary notifications ✅ |
-| v2.3 | Multi-tenant comparison dashboard |
-| v2.4 | Trend-based alerting (score drops >10 points) |
-| v3.0 | AWS IAM and GCP IAM check modules |
-| v3.1 | Microsoft SSO / Entra ID authentication (requires HTTPS) |
-| v3.2 | AI-powered risk narrative and remediation suggestions |
-| v3.3 | Remediation workflow with Jira/ServiceNow ticket creation |
+Open work and ideas are listed in [`docs/TASKS.md`](docs/TASKS.md), and shipped changes in [`UPGRADE-NOTES.md`](UPGRADE-NOTES.md). The project is not under active development, so there are no planned dates. Contributions are welcome.
 
 ---
 

@@ -345,4 +345,16 @@ The first scan of a real tenant (a free tenant with security defaults on) report
 
 **Three more read-only Graph permissions** are needed for checks that got 403 on every tenant: `Agreement.Read.All`, `EntitlementManagement.Read.All` and `IdentityRiskyServicePrincipal.Read.All`. Re-run `Setup-EntraGuardSPN.ps1`, or add them under API permissions and grant admin consent. Without them, those three checks report `error`.
 
+### Scheduling, registries and notice
+
+| Change | What you might notice |
+|---|---|
+| `SCAN_SCHEDULE_CRON` works | It was documented but ignored: the scan ran 24 hours after the scheduler last started. Scheduled scans now run daily at 06:00 UTC unless you set another cron expression (UTC). |
+| `CELERY_CONCURRENCY` works | Also documented but ignored. The default is still 2. |
+| Email, Teams, Slack and PagerDuty alerts removed from the README | They were never implemented; no functionality was removed. |
+
+New **Deploy to Azure** button (`deploy/azure`): one VM with automatic HTTPS.
+
+Images are also published to GitHub Container Registry; set `EG_REGISTRY=ghcr.io/jahmed-cloud` with the current `docker-compose.example.yml` to use them. The dashboard, About page and README carry a notice about the use of Microsoft's names and the project's status, and the app has an icon.
+
 No database changes. `docker compose pull && docker compose up -d`, then run a scan.

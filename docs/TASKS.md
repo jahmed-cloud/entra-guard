@@ -11,7 +11,8 @@ The single list of what's next. Move an item to **Done** with its release when i
 5. **Scan a P1 and a P2 tenant.** The only real tenant scanned so far is free, so the 53 licence-gated checks (Conditional Access, PIM, Identity Protection, sign-in logs) have never run against real data. Expect bugs like the ones v2.6.0 fixed.
 6. **Compare a real scan against Maester or CISA ScubaGear** on the same tenant and reconcile differences, to find checks that are wrong rather than merely different.
 7. **Test Microsoft sign-in end to end** against a real app registration with `EntraGuard.Admin` / `EntraGuard.Viewer` assigned (needs an HTTPS `APP_BASE_URL`, or the localhost redirect URI). Unit tests cover the mapping with a fake token endpoint only.
-8. **Add a `LICENSE` file.** The README says MIT but the file is missing.
+8. **Run the Azure deployment for real once.** The template passes Azure's validation and the installer was run in a container, but no VM has been created from it.
+9. **Add a `LICENSE` file.** The README says MIT but the file is missing.
 
 ## Backlog
 
@@ -22,10 +23,10 @@ The single list of what's next. Move an item to **Done** with its release when i
 - Move the token from `localStorage` to an HttpOnly cookie for local logins too (needs CSRF protection on writes).
 - Account lockout per username, in addition to the per-IP rate limit.
 - Optional Redis password and Postgres TLS for deployments where the internal network isn't trusted.
-- **README documents things the code doesn't do:** email/Teams/Slack notifications, `SCAN_SCHEDULE_CRON` and `CELERY_CONCURRENCY` (the schedule is a fixed 24 h and concurrency is fixed at 2). Either build them or remove them from the README.
+- Scan notifications (email, Teams, Slack). The README used to claim them; they were never built.
 - Export findings (CSV/PDF) from the UI.
 - Support national clouds (`graph.microsoft.us`, `microsoftgraph.chinacloudapi.cn`) — `GraphClient.GRAPH_ORIGIN` is currently fixed.
-- Image scanning (Trivy) and Dependabot in CI; pin base images by digest.
+- Image scanning (Trivy) in CI and Dependabot; pin base images by digest.
 - End-to-end test in CI: bring the example stack up and run the smoke test from RELEASING.md.
 - Company-sponsor section in the README once there are sponsors.
 - Only 20 checks have a full hand-written remediation guide in the UI (`REM` in `App.tsx`); the other 102 fall back to the engine's one-paragraph remediation text. Write guides for the Critical and High ones first.
@@ -38,6 +39,10 @@ The single list of what's next. Move an item to **Done** with its release when i
 - False passes fixed: swallowed per-item errors, role assignments query, role member properties, PIM-001, PIM-004
 - False failures fixed: security defaults counted by MFA-002/CA-002/CA-LEGACY; number matching; Microsoft first-party apps; guest admins' MFA
 - 3 more read-only Graph permissions in the setup script (terms of use, access packages, risky service principals)
+- `SCAN_SCHEDULE_CRON` and `CELERY_CONCURRENCY` implemented; README claims for unbuilt features removed
+- Images on GHCR as well as Docker Hub, built by `release.yml` from a version tag
+- Deploy to Azure button (`deploy/azure`)
+- Notice (fair use of names, project status, contact) and icon in the README and the app
 - Checks that passed unconditionally now test something (IDENTITY-003, IDENTITY-004, IDENTITY-014, PRIV-006); CA-016, IDENTITY-007 and IDENTITY-011 test the right thing; a test fails if any check passes while every Graph call is refused
 
 ### v2.5.1
