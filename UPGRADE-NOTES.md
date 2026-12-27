@@ -296,3 +296,53 @@ Dashboard fixes found while taking the README screenshots. No breaking changes, 
 - **Login page** had a white strip around the edge (the browser's default page margin).
 - **Phone layout:** the tenant name slid underneath the "critical" badge in the top bar.
 - New `docs/CHECKS.md`, a generated catalogue of every check (the README linked to it but it did not exist), and screenshots in the README. The README's check counts were out of date (115 → 122).
+
+---
+
+## 13. v2.6.0 — Entra app roles and scan accuracy
+
+### Microsoft sign-in: roles from Entra app roles
+
+**Older images:** builds up to `v2.3.1` made **every** Microsoft sign-in an admin. That was fixed in v2.4.0 (viewers by default), but until now EntraGuard ignored Entra app roles entirely. If you ever ran `v2.3.1` or older with Microsoft sign-in configured, upgrade and check the Users page for accounts that shouldn't be admins.
+
+Roles for Microsoft sign-in now come from app roles on the EntraGuard app registration:
+
+| App role value | EntraGuard role |
+|---|---|
+| `EntraGuard.Admin` | admin |
+| `EntraGuard.Viewer` | viewer |
+| none | viewer (or refused with `MSAL_REQUIRE_APP_ROLE=true`) |
+
+To set it up, re-run `Setup-EntraGuardSPN.ps1` (it adds both roles to an existing app registration without touching anything else), or add them by hand under **App registrations → EntraGuard-CSPM → App roles** with exactly these values and allowed member type *Users/Groups*. Then assign them under **Enterprise applications → EntraGuard-CSPM → Users and groups**. Group assignment needs Entra ID P1.
+
+| Change | What you might notice |
+|---|---|
+| An app role always wins | A user with `EntraGuard.Viewer` is a viewer even if listed in `MSAL_ADMIN_USERS`. On the Users page their role shows "Role from Entra" and changing it returns `400`. |
+| Role changes in Entra apply at the next Microsoft sign-in | Removing someone's `EntraGuard.Admin` assignment demotes them to viewer when they next sign in. Disabling them on the Users page still takes effect at once. |
+| `MSAL_REQUIRE_APP_ROLE=true` | Accounts without either app role can't sign in (the login page says why), and existing sessions for them stop working. |
+| No app roles assigned | Nothing changes: `MSAL_ADMIN_USERS` and the Users page work as before. |
+
+New settings: `MSAL_ADMIN_ROLE`, `MSAL_VIEWER_ROLE`, `MSAL_REQUIRE_APP_ROLE`. The ID token from Microsoft is now checked for audience, tenant, expiry and user.
+
+### Scan accuracy
+
+The first scan of a real tenant (a free tenant with security defaults on) reported 70 failures. About half were wrong. This release fixes what that scan exposed.
+
+| Change | What you might notice |
+|---|---|
+| A check Graph refused (403, or 400 for a missing licence) is `error`, not `failed` | Fewer failures. Its remediation now says whether a permission or a licence is missing, and quotes Graph's message. |
+| New status `not_applicable` | On a tenant without Entra ID P1/P2, the checks for controls that need that licence (Conditional Access, PIM, Identity Protection, sign-in logs; 53 checks on a free tenant) show as not applicable instead of failing or passing on an empty list. The dashboard shows them under "Not checked", and the posture score and pass rate count only checks that ran, so **your score may go up or down**. |
+| Some checks that used to pass now fail or error | They were passing on data they never read: per-user lookups that hit a 403 were skipped silently (stale admins, admin MFA methods, disabled users with roles and others), the role-assignment query was rejected by Graph and treated as "no assignments", and role member queries didn't return `userType`/`accountEnabled`/`onPremisesSyncEnabled` (guest admins, cloud-only admins). |
+| Security defaults count | MFA-002, CA-002 and CA-LEGACY pass when security defaults are on, matching their `-V2` counterparts. |
+| MFA-003 passes | Microsoft enforces number matching on every Authenticator push since 2023; the check read a missing setting as "disabled". |
+| Microsoft's own apps are skipped | APP-004 and APP-005 no longer list Microsoft first-party service principals or managed identities. |
+| Guest admins in MFA-001 | Admins who are guests or Microsoft accounts (their MFA lives in their home tenant) are listed under `external_admins_not_checked` instead of as "not registered". |
+| PIM-001 and PIM-004 work | PIM-001 read fields that don't exist and never found a permanent assignment; PIM-004 used a retired API and passed unconditionally. The PIM policy checks used a filter Graph rejects. |
+| A check that crashes shows as `error` | Previously it was dropped from the scan. |
+| Four checks no longer pass unconditionally | IDENTITY-003 (smart lockout) and IDENTITY-004 (custom banned passwords) now read the tenant's Password Rule Settings; IDENTITY-014 checks whether B2B direct connect is open inbound to all external users; PRIV-006 now looks for role assignments whose user or app no longer exists. Each used to report "passed" without testing anything. |
+| Some checks renamed to say what they test | CA-016 "No token lifetime policy extends access tokens" (it now fails only for access tokens longer than an hour, not for having no policy); PRIV-006 "No orphaned directory role assignments"; IDENTITY-014 "B2B direct connect not open to all external users"; IDENTITY-007 "Enabled member accounts have a licence" (guests are skipped, and on a tenant with no licences at all it is not applicable). |
+| IDENTITY-011 (shared accounts) matches generic names only | `admin@`, `helpdesk@` or `shared.mailbox@` still fail; a named admin account such as `jane.admin@` no longer does. |
+
+**Three more read-only Graph permissions** are needed for checks that got 403 on every tenant: `Agreement.Read.All`, `EntitlementManagement.Read.All` and `IdentityRiskyServicePrincipal.Read.All`. Re-run `Setup-EntraGuardSPN.ps1`, or add them under API permissions and grant admin consent. Without them, those three checks report `error`.
+
+No database changes. `docker compose pull && docker compose up -d`, then run a scan.

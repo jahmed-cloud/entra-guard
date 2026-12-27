@@ -33,6 +33,57 @@ def get_sync_db():
 
 
 # ── MS Graph client ──────────────────────────────────────────────────────────
+class GraphError(RuntimeError):
+    """A Graph request that failed, with Graph's own error code and message
+    (e.g. 403 Authentication_RequestFromNonPremiumTenantOrB2CTenant), so a
+    finding can say *why* a check couldn't run."""
+
+    def __init__(self, status_code, code="", message="", path=""):
+        self.status_code = status_code
+        self.code = code or ""
+        self.graph_message = message or ""
+        self.path = path
+        detail = f"{self.code}: {self.graph_message}".strip(": ") or "no details"
+        super().__init__(f"Graph {status_code} on {path}: {detail}")
+
+    @classmethod
+    def from_response(cls, response, url):
+        code = message = ""
+        try:
+            err = (response.json() or {}).get("error") or {}
+            code, message = str(err.get("code") or ""), str(err.get("message") or "")
+        except Exception:
+            pass
+        path = str(url).replace(GraphClient.GRAPH_ORIGIN, "").split("?", 1)[0]
+        return cls(response.status_code, code, message[:300], path)
+
+
+def _lookup_failed(exc):
+    """Per-item lookups inside a check (one user, one app...). An object that
+    disappeared mid-scan (404) can be skipped; anything else (a 403 for a
+    missing licence or permission, a 400 bad query) used to be swallowed by
+    `except Exception: pass`, and the check then passed on data it never
+    saw. Re-raising lets the check report an error instead."""
+    if getattr(exc, "status_code", None) == 404:
+        return
+    raise exc
+
+
+# Fields the role-member checks read. /directoryRoles/{id}/members returns
+# only a default property set, without userType, accountEnabled or
+# onPremisesSyncEnabled, so checks reading them always saw None and passed.
+ROLE_MEMBER_SELECT = "id,displayName,userPrincipalName,userType,accountEnabled,onPremisesSyncEnabled,mail"
+
+# Tenants that publish Microsoft's first-party apps (appOwnerOrganizationId).
+MICROSOFT_TENANT_IDS = {
+    "f8cdef31-a31e-4b4a-93e4-5f571e91255a",  # Microsoft Services
+    "72f988bf-86f1-41af-91ab-2d7cd011db47",  # Microsoft
+}
+
+
+def _is_microsoft_sp(sp):
+    return str(sp.get("appOwnerOrganizationId") or "").lower() in MICROSOFT_TENANT_IDS
+
 _GUID = r"[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}"
 _GUID_RE = re.compile(rf"^{_GUID}$")
 # Same rule as the API's target validation (routers/targets.py): a tenant is
@@ -96,7 +147,8 @@ class GraphClient:
             if r.status_code not in (429, 503, 504) or attempt == self.MAX_RETRIES:
                 break
             time.sleep(self._retry_delay(r, attempt))
-        r.raise_for_status()
+        if r.status_code >= 400:
+            raise GraphError.from_response(r, url)
         return r.json()
 
     def _retry_delay(self, response, attempt):
@@ -143,19 +195,37 @@ class GraphClient:
         return self.get_all_pages("/directoryRoles")
 
     def get_role_members(self, role_id):
-        return self.get_all_pages(f"/directoryRoles/{role_id}/members")
+        return self.get_all_pages(f"/directoryRoles/{role_id}/members?$select={ROLE_MEMBER_SELECT}")
+
+    def get_role_definitions(self):
+        """{roleDefinitionId: roleDefinition}, fetched once per scan."""
+        if getattr(self, "_role_definitions", None) is None:
+            self._role_definitions = {
+                d["id"]: d for d in self.get_all_pages(
+                    "/roleManagement/directory/roleDefinitions?$select=id,displayName,description,isBuiltIn")
+                if d.get("id")}
+        return self._role_definitions
 
     def get_privileged_role_assignments(self):
-        try:
-            return self.get_all_pages("/roleManagement/directory/roleAssignments?$expand=principal,roleDefinition")
-        except Exception:
-            return []
+        """Directory role assignments with `principal` and `roleDefinition`
+        filled in. Graph v1.0 rejects expanding both at once (400), and the
+        old code swallowed that error, so every check built on this saw an
+        empty tenant and passed. Errors now propagate to the check."""
+        assignments = self.get_all_pages("/roleManagement/directory/roleAssignments?$expand=principal")
+        definitions = self.get_role_definitions()
+        for a in assignments:
+            a["roleDefinition"] = definitions.get(a.get("roleDefinitionId"), {})
+            a["principal"] = a.get("principal") or {}
+        return assignments
 
     def get_pim_role_assignments(self):
-        try:
-            return self.get_all_pages("/roleManagement/directory/roleEligibilitySchedules?$expand=principal,roleDefinition")
-        except Exception:
-            return []
+        """Eligible (PIM) assignments. Needs Entra ID P2; errors propagate."""
+        assignments = self.get_all_pages("/roleManagement/directory/roleEligibilitySchedules?$expand=principal")
+        definitions = self.get_role_definitions()
+        for a in assignments:
+            a["roleDefinition"] = definitions.get(a.get("roleDefinitionId"), {})
+            a["principal"] = a.get("principal") or {}
+        return assignments
 
 
 # ── Check functions ──────────────────────────────────────────────────────────
@@ -195,12 +265,15 @@ def check_mfa_privileged_roles(graph, target_config):
         and p.get("conditions", {}).get("users", {}).get("includeRoles")
         and "mfa" in str(p.get("grantControls", {}).get("builtInControls", [])).lower()
     ]
+    # Security defaults require MFA for the privileged roles at every sign-in.
+    sd = not mfa_priv and _security_defaults_enabled(graph)
+    ok = bool(mfa_priv) or sd
     return {
         "check_id": "AZURE-CA-002", "severity": "High",
-        "status": "passed" if mfa_priv else "failed",
-        "score": 0.0 if mfa_priv else 8.1,
-        "affected_resources": [] if mfa_priv else [{"issue": "No CA policy requiring MFA for privileged roles"}],
-        "evidence": {"matching_policies": len(mfa_priv)},
+        "status": "passed" if ok else "failed",
+        "score": 0.0 if ok else 8.1,
+        "affected_resources": [] if ok else [{"issue": "No CA policy requiring MFA for privileged roles"}],
+        "evidence": {"matching_policies": len(mfa_priv), **({"covered_by": "security_defaults"} if sd else {})},
         "risk_description": "Privileged roles accessible without MFA.",
         "remediation_steps": "Create CA policy: Users → Directory roles (privileged) → Grant: Require MFA.",
         "estimated_effort": "Low",
@@ -218,12 +291,15 @@ def check_block_legacy_auth(graph, target_config):
         and p.get("conditions", {}).get("clientAppTypes")
         and any(c in str(p["conditions"]["clientAppTypes"]) for c in ["exchangeActiveSync", "other"])
     ]
+    # Security defaults block legacy authentication for everyone.
+    sd = not legacy_block and _security_defaults_enabled(graph)
+    ok = bool(legacy_block) or sd
     return {
         "check_id": "AZURE-CA-LEGACY", "severity": "High",
-        "status": "passed" if legacy_block else "failed",
-        "score": 0.0 if legacy_block else 5.9,
-        "affected_resources": [] if legacy_block else [{"issue": "No CA policy blocking legacy auth"}],
-        "evidence": {"blocking_policies": len(legacy_block)},
+        "status": "passed" if ok else "failed",
+        "score": 0.0 if ok else 5.9,
+        "affected_resources": [] if ok else [{"issue": "No CA policy blocking legacy auth"}],
+        "evidence": {"blocking_policies": len(legacy_block), **({"covered_by": "security_defaults"} if sd else {})},
         "risk_description": "Legacy auth bypasses MFA — used in >99% of password spray attacks.",
         "remediation_steps": "Create CA policy blocking Exchange ActiveSync and Other clients.",
         "estimated_effort": "Low",
@@ -235,32 +311,39 @@ def check_privileged_admins_mfa(graph, target_config):
     try:
         roles = graph.get_all_pages("/directoryRoles")
         privileged_names = {"Global Administrator", "Security Administrator", "Privileged Role Administrator"}
-        not_registered = []
+        not_registered, guests = [], []
         for role in roles:
             if role.get("displayName") not in privileged_names:
                 continue
-            members = graph.get_all_pages(f"/directoryRoles/{role['id']}/members")
+            members = graph.get_all_pages(f"/directoryRoles/{role['id']}/members?$select={ROLE_MEMBER_SELECT}")
             for m in members:
+                if m.get("userType") == "Guest" or "#EXT#" in (m.get("userPrincipalName") or ""):
+                    # A guest's MFA methods are registered in its home tenant
+                    # or Microsoft account and are invisible here. Reported
+                    # separately rather than as "not registered".
+                    guests.append({"user": m.get("displayName"), "upn": m.get("userPrincipalName"), "role": role.get("displayName")})
+                    continue
                 try:
                     methods = graph.get_all_pages(f"/users/{m['id']}/authentication/methods")
                     non_pwd = [x for x in methods if "password" not in x.get("@odata.type", "").lower()]
                     if not non_pwd:
                         not_registered.append({"user": m.get("displayName"), "upn": m.get("userPrincipalName"), "role": role.get("displayName")})
-                except Exception:
-                    pass
+                except Exception as _e:
+                    _lookup_failed(_e)
         return {
             "check_id": "AZURE-MFA-001", "severity": "Critical",
             "status": "passed" if not not_registered else "failed",
             "score": 9.2 if not_registered else 0.0,
             "affected_resources": not_registered,
-            "evidence": {"unregistered_count": len(not_registered)},
+            "evidence": {"unregistered_count": len(not_registered),
+                         **({"external_admins_not_checked": guests} if guests else {})},
             "risk_description": "Privileged admins without MFA are one password away from full tenant compromise.",
             "remediation_steps": "Require immediate MFA registration for all Global Admins.",
             "estimated_effort": "Low",
         }
     except Exception as e:
         _err = str(e)
-        _status = "failed" if ("403" in _err or "Forbidden" in _err) else "error"
+        _status = "error"
         _rem = ("Grant the required Microsoft Graph API permission and click 'Grant admin consent' in the Azure Portal." if _status == "failed" else "Check the worker logs for details.")
         return {
             "check_id": "AZURE-MFA-001", "severity": "Critical",
@@ -275,28 +358,35 @@ def check_privileged_admins_mfa(graph, target_config):
 def check_no_permanent_roles(graph, target_config):
     """AZURE-PIM-001 — No permanent active role assignments outside break glass"""
     try:
-        assignments = graph.get_privileged_role_assignments()
+        # Active assignments with no end date. The old version read fields
+        # that unifiedRoleAssignment doesn't have, so it never found any.
+        # Needs Entra ID P2 (PIM); without it the check is not applicable.
+        instances = graph.get_all_pages(
+            "/roleManagement/directory/roleAssignmentScheduleInstances?$filter=assignmentType eq 'Assigned'&$expand=principal")
+        definitions = graph.get_role_definitions()
+        bg_group_id = target_config.get("break_glass_group_id", "")
+        bg_ids = {m.get("id") for m in graph.get_all_pages(f"/groups/{bg_group_id}/members?$select=id")} if bg_group_id else set()
         permanent = [
-            {"user": a.get("principal", {}).get("displayName"),
-             "role": a.get("roleDefinition", {}).get("displayName"),
-             "id": a.get("principalId")}
-            for a in assignments
-            if a.get("assignmentType") == "Assigned"
-            and not a.get("scheduleInfo", {}).get("expiration")
+            {"user": (i.get("principal") or {}).get("displayName"),
+             "role": definitions.get(i.get("roleDefinitionId"), {}).get("displayName"),
+             "id": i.get("principalId")}
+            for i in instances
+            if not i.get("endDateTime") and i.get("principalId") not in bg_ids
         ]
         return {
             "check_id": "AZURE-PIM-001", "severity": "High",
             "status": "passed" if not permanent else "failed",
             "score": 5.5 if permanent else 0.0,
             "affected_resources": permanent[:20],
-            "evidence": {"permanent_count": len(permanent)},
+            "evidence": {"permanent_count": len(permanent), "active_assignments": len(instances),
+                         "break_glass_excluded": len(bg_ids)},
             "risk_description": "Permanent role assignments mean standing privilege — any compromise is immediately privileged.",
             "remediation_steps": "Enable PIM and convert permanent assignments to eligible.",
             "estimated_effort": "Low",
         }
     except Exception as e:
         _err = str(e)
-        _status = "failed" if ("403" in _err or "Forbidden" in _err) else "error"
+        _status = "error"
         _rem = ("Grant the required Microsoft Graph API permission and click 'Grant admin consent' in the Azure Portal." if _status == "failed" else "Check the worker logs for details.")
         return {
             "check_id": "AZURE-PIM-001", "severity": "High",
@@ -316,7 +406,7 @@ def check_privileged_accounts_cloud_only(graph, target_config):
         for role in roles:
             if role.get("displayName") != "Global Administrator":
                 continue
-            members = graph.get_all_pages(f"/directoryRoles/{role['id']}/members")
+            members = graph.get_all_pages(f"/directoryRoles/{role['id']}/members?$select={ROLE_MEMBER_SELECT}")
             for m in members:
                 if m.get("onPremisesSyncEnabled"):
                     synced_admins.append({"user": m.get("displayName"), "upn": m.get("userPrincipalName")})
@@ -332,7 +422,7 @@ def check_privileged_accounts_cloud_only(graph, target_config):
         }
     except Exception as e:
         _err = str(e)
-        _status = "failed" if ("403" in _err or "Forbidden" in _err) else "error"
+        _status = "error"
         _rem = ("Grant the required Microsoft Graph API permission and click 'Grant admin consent' in the Azure Portal." if _status == "failed" else "Check the worker logs for details.")
         return {
             "check_id": "AZURE-PRIV-001", "severity": "Critical",
@@ -372,7 +462,7 @@ def check_guest_pending_invitations(graph, target_config):
         }
     except Exception as e:
         _err = str(e)
-        _status = "failed" if ("403" in _err or "Forbidden" in _err) else "error"
+        _status = "error"
         _rem = ("Grant the required Microsoft Graph API permission and click 'Grant admin consent' in the Azure Portal." if _status == "failed" else "Check the worker logs for details.")
         return {
             "check_id": "AZURE-GUEST-001", "severity": "Medium",
@@ -391,7 +481,7 @@ def check_stale_privileged_users(graph, target_config):
         roles = graph.get_all_pages("/directoryRoles")
         stale = []
         for role in roles:
-            members = graph.get_all_pages(f"/directoryRoles/{role['id']}/members")
+            members = graph.get_all_pages(f"/directoryRoles/{role['id']}/members?$select={ROLE_MEMBER_SELECT}")
             for m in members:
                 try:
                     u = graph.get(f"/users/{m['id']}?$select=id,displayName,userPrincipalName,signInActivity,accountEnabled")
@@ -400,8 +490,8 @@ def check_stale_privileged_users(graph, target_config):
                         if u.get("accountEnabled"):
                             stale.append({"user": u.get("displayName"), "upn": u.get("userPrincipalName"),
                                           "role": role.get("displayName"), "last_sign_in": last or "Never"})
-                except Exception:
-                    pass
+                except Exception as _e:
+                    _lookup_failed(_e)
         return {
             "check_id": "AZURE-STALE-001", "severity": "High",
             "status": "passed" if not stale else "failed",
@@ -414,7 +504,7 @@ def check_stale_privileged_users(graph, target_config):
         }
     except Exception as e:
         _err = str(e)
-        _status = "failed" if ("403" in _err or "Forbidden" in _err) else "error"
+        _status = "error"
         _rem = ("Grant the required Microsoft Graph API permission and click 'Grant admin consent' in the Azure Portal." if _status == "failed" else "Check the worker logs for details.")
         return {
             "check_id": "AZURE-STALE-001", "severity": "High",
@@ -455,7 +545,7 @@ def check_app_credential_expiry(graph, target_config):
         }
     except Exception as e:
         _err = str(e)
-        _status = "failed" if ("403" in _err or "Forbidden" in _err) else "error"
+        _status = "error"
         _rem = ("Grant the required Microsoft Graph API permission and click 'Grant admin consent' in the Azure Portal." if _status == "failed" else "Check the worker logs for details.")
         return {
             "check_id": "AZURE-APP-001", "severity": "Medium",
@@ -486,7 +576,7 @@ def check_user_consent_disabled(graph, target_config):
         }
     except Exception as e:
         _err = str(e)
-        _status = "failed" if ("403" in _err or "Forbidden" in _err) else "error"
+        _status = "error"
         _rem = ("Grant the required Microsoft Graph API permission and click 'Grant admin consent' in the Azure Portal." if _status == "failed" else "Check the worker logs for details.")
         return {
             "check_id": "AZURE-CONSENT-001", "severity": "High",
@@ -522,12 +612,12 @@ def check_high_signin_risk_policy(graph, target_config):
 def check_app_assignment_required(graph, target_config):
     """AZURE-APP-005 — Enterprise apps require user assignment"""
     try:
-        sps = graph.get_all_pages("/servicePrincipals?$select=id,displayName,appId,accountEnabled,appRoleAssignmentRequired&$filter=accountEnabled eq true")
+        sps = graph.get_all_pages("/servicePrincipals?$select=id,displayName,appId,accountEnabled,appRoleAssignmentRequired,appOwnerOrganizationId,servicePrincipalType&$filter=accountEnabled eq true")
         no_assignment = [
             {"app": s.get("displayName"), "id": s.get("id")}
             for s in sps
-            if not s.get("appRoleAssignmentRequired", False)
-            and not s.get("displayName", "").startswith("Microsoft")
+            if not s.get("appRoleAssignmentRequired", False) and not _is_microsoft_sp(s)
+            and s.get("servicePrincipalType", "Application") == "Application"
         ]
         return {
             "check_id": "AZURE-APP-005", "severity": "High",
@@ -541,7 +631,7 @@ def check_app_assignment_required(graph, target_config):
         }
     except Exception as e:
         _err = str(e)
-        _status = "failed" if ("403" in _err or "Forbidden" in _err) else "error"
+        _status = "error"
         _rem = ("Grant the required Microsoft Graph API permission and click 'Grant admin consent' in the Azure Portal." if _status == "failed" else "Check the worker logs for details.")
         return {
             "check_id": "AZURE-APP-005", "severity": "High",
@@ -570,7 +660,7 @@ def check_admin_consent_workflow(graph, target_config):
         }
     except Exception as e:
         _err = str(e)
-        _status = "failed" if ("403" in _err or "Forbidden" in _err) else "error"
+        _status = "error"
         _rem = ("Grant the required Microsoft Graph API permission and click 'Grant admin consent' in the Azure Portal." if _status == "failed" else "Check the worker logs for details.")
         return {
             "check_id": "AZURE-APP-006", "severity": "Medium",
@@ -603,7 +693,7 @@ def check_sp_certificate_credentials(graph, target_config):
         }
     except Exception as e:
         _err = str(e)
-        _status = "failed" if ("403" in _err or "Forbidden" in _err) else "error"
+        _status = "error"
         _rem = ("Grant the required Microsoft Graph API permission and click 'Grant admin consent' in the Azure Portal." if _status == "failed" else "Check the worker logs for details.")
         return {
             "check_id": "AZURE-APP-013", "severity": "Medium",
@@ -625,8 +715,8 @@ def check_apps_without_owners(graph, target_config):
                 owners = graph.get_all_pages(f"/applications/{a['id']}/owners")
                 if not owners:
                     no_owners.append({"app": a.get("displayName"), "id": a.get("id")})
-            except Exception:
-                pass
+            except Exception as _e:
+                _lookup_failed(_e)
         return {
             "check_id": "AZURE-APP-017", "severity": "Low",
             "status": "passed" if not no_owners else "failed",
@@ -639,7 +729,7 @@ def check_apps_without_owners(graph, target_config):
         }
     except Exception as e:
         _err = str(e)
-        _status = "failed" if ("403" in _err or "Forbidden" in _err) else "error"
+        _status = "error"
         _rem = ("Grant the required Microsoft Graph API permission and click 'Grant admin consent' in the Azure Portal." if _status == "failed" else "Check the worker logs for details.")
         return {
             "check_id": "AZURE-APP-017", "severity": "Low",
@@ -668,7 +758,7 @@ def check_user_app_registration_disabled(graph, target_config):
         }
     except Exception as e:
         _err = str(e)
-        _status = "failed" if ("403" in _err or "Forbidden" in _err) else "error"
+        _status = "error"
         _rem = ("Grant the required Microsoft Graph API permission and click 'Grant admin consent' in the Azure Portal." if _status == "failed" else "Check the worker logs for details.")
         return {
             "check_id": "AZURE-IDENTITY-017", "severity": "Medium",
@@ -697,7 +787,7 @@ def check_security_group_creation(graph, target_config):
         }
     except Exception as e:
         _err = str(e)
-        _status = "failed" if ("403" in _err or "Forbidden" in _err) else "error"
+        _status = "error"
         _rem = ("Grant the required Microsoft Graph API permission and click 'Grant admin consent' in the Azure Portal." if _status == "failed" else "Check the worker logs for details.")
         return {
             "check_id": "AZURE-GROUP-005", "severity": "Medium",
@@ -727,7 +817,7 @@ def check_mfa_registration_campaign(graph, target_config):
         }
     except Exception as e:
         _err = str(e)
-        _status = "failed" if ("403" in _err or "Forbidden" in _err) else "error"
+        _status = "error"
         _rem = ("Grant the required Microsoft Graph API permission and click 'Grant admin consent' in the Azure Portal." if _status == "failed" else "Check the worker logs for details.")
         return {
             "check_id": "AZURE-IDENTITY-013", "severity": "Medium",
@@ -801,7 +891,7 @@ def check_ca_persistent_browser(graph, target_config):
         }
     except Exception as e:
         _err = str(e)
-        _status = "failed" if ("403" in _err or "Forbidden" in _err) else "error"
+        _status = "error"
         return {
             "check_id": "AZURE-CA-006", "severity": "Medium",
             "status": _status, "score": 0.0, "affected_resources": [],
@@ -838,12 +928,15 @@ def check_ca_mfa_all_users(graph, target_config):
         and "All" in str(p.get("conditions", {}).get("users", {}).get("includeUsers", []))
         and "mfa" in str(p.get("grantControls", {}).get("builtInControls", [])).lower()
     ]
+    # Security defaults require every user to register for and use MFA.
+    sd = not mfa_all and _security_defaults_enabled(graph)
+    ok = bool(mfa_all) or sd
     return {
         "check_id": "AZURE-MFA-002", "severity": "High",
-        "status": "passed" if mfa_all else "failed",
-        "score": 0.0 if mfa_all else 8.0,
-        "affected_resources": [] if mfa_all else [{"issue": "No CA policy requiring MFA for all users"}],
-        "evidence": {"mfa_all_policies": len(mfa_all)},
+        "status": "passed" if ok else "failed",
+        "score": 0.0 if ok else 8.0,
+        "affected_resources": [] if ok else [{"issue": "No CA policy requiring MFA for all users"}],
+        "evidence": {"mfa_all_policies": len(mfa_all), **({"covered_by": "security_defaults"} if sd else {})},
         "risk_description": "Without MFA for all users, any compromised password grants full access.",
         "remediation_steps": "Create CA policy: All users → All cloud apps → Grant: Require MFA.",
         "estimated_effort": "Low",
@@ -924,7 +1017,7 @@ def check_sspr_enabled(graph, target_config):
         }
     except Exception as e:
         _err = str(e)
-        _status = "failed" if ("403" in _err or "Forbidden" in _err) else "error"
+        _status = "error"
         _rem = ("Grant the required Microsoft Graph API permission and click 'Grant admin consent' in the Azure Portal." if _status == "failed" else "Check the worker logs for details.")
         return {
             "check_id": "AZURE-IDENTITY-001", "severity": "Medium",
@@ -952,7 +1045,7 @@ def check_sspr_requires_two_methods(graph, target_config):
         }
     except Exception as e:
         _err = str(e)
-        _status = "failed" if ("403" in _err or "Forbidden" in _err) else "error"
+        _status = "error"
         _rem = ("Grant the required Microsoft Graph API permission and click 'Grant admin consent' in the Azure Portal." if _status == "failed" else "Check the worker logs for details.")
         return {
             "check_id": "AZURE-IDENTITY-002", "severity": "Medium",
@@ -981,7 +1074,7 @@ def check_no_guest_invite_all_users(graph, target_config):
         }
     except Exception as e:
         _err = str(e)
-        _status = "failed" if ("403" in _err or "Forbidden" in _err) else "error"
+        _status = "error"
         _rem = ("Grant the required Microsoft Graph API permission and click 'Grant admin consent' in the Azure Portal." if _status == "failed" else "Check the worker logs for details.")
         return {
             "check_id": "AZURE-GUEST-002", "severity": "Medium",
@@ -1011,7 +1104,7 @@ def check_guest_access_restricted(graph, target_config):
         }
     except Exception as e:
         _err = str(e)
-        _status = "failed" if ("403" in _err or "Forbidden" in _err) else "error"
+        _status = "error"
         _rem = ("Grant the required Microsoft Graph API permission and click 'Grant admin consent' in the Azure Portal." if _status == "failed" else "Check the worker logs for details.")
         return {
             "check_id": "AZURE-GUEST-003", "severity": "Medium",
@@ -1038,7 +1131,7 @@ def check_named_locations_defined(graph, target_config):
         }
     except Exception as e:
         _err = str(e)
-        _status = "failed" if ("403" in _err or "Forbidden" in _err) else "error"
+        _status = "error"
         _rem = ("Grant the required Microsoft Graph API permission and click 'Grant admin consent' in the Azure Portal." if _status == "failed" else "Check the worker logs for details.")
         return {
             "check_id": "AZURE-CA-010", "severity": "Medium",
@@ -1065,7 +1158,7 @@ def check_terms_of_use(graph, target_config):
         }
     except Exception as e:
         _err = str(e)
-        _status = "failed" if ("403" in _err or "Forbidden" in _err) else "error"
+        _status = "error"
         _rem = ("Grant the required Microsoft Graph API permission and click 'Grant admin consent' in the Azure Portal." if _status == "failed" else "Check the worker logs for details.")
         return {
             "check_id": "AZURE-IDENTITY-010", "severity": "Low",
@@ -1084,7 +1177,7 @@ def check_no_global_admin_service_accounts(graph, target_config):
         for role in roles:
             if role.get("displayName") != "Global Administrator":
                 continue
-            members = graph.get_all_pages(f"/directoryRoles/{role['id']}/members")
+            members = graph.get_all_pages(f"/directoryRoles/{role['id']}/members?$select={ROLE_MEMBER_SELECT}")
             for m in members:
                 upn = m.get("userPrincipalName", "")
                 if any(x in upn.lower() for x in ["svc", "service", "svc-", "-svc", "app", "automation", "bot", "robot"]):
@@ -1101,7 +1194,7 @@ def check_no_global_admin_service_accounts(graph, target_config):
         }
     except Exception as e:
         _err = str(e)
-        _status = "failed" if ("403" in _err or "Forbidden" in _err) else "error"
+        _status = "error"
         _rem = ("Grant the required Microsoft Graph API permission and click 'Grant admin consent' in the Azure Portal." if _status == "failed" else "Check the worker logs for details.")
         return {
             "check_id": "AZURE-PRIV-002", "severity": "Critical",
@@ -1119,7 +1212,7 @@ def check_max_global_admins(graph, target_config):
         ga_count = 0
         for role in roles:
             if role.get("displayName") == "Global Administrator":
-                members = graph.get_all_pages(f"/directoryRoles/{role['id']}/members")
+                members = graph.get_all_pages(f"/directoryRoles/{role['id']}/members?$select={ROLE_MEMBER_SELECT}")
                 ga_count = len(members)
                 break
         return {
@@ -1134,7 +1227,7 @@ def check_max_global_admins(graph, target_config):
         }
     except Exception as e:
         _err = str(e)
-        _status = "failed" if ("403" in _err or "Forbidden" in _err) else "error"
+        _status = "error"
         _rem = ("Grant the required Microsoft Graph API permission and click 'Grant admin consent' in the Azure Portal." if _status == "failed" else "Check the worker logs for details.")
         return {
             "check_id": "AZURE-PRIV-003", "severity": "High",
@@ -1152,7 +1245,7 @@ def check_min_global_admins(graph, target_config):
         ga_count = 0
         for role in roles:
             if role.get("displayName") == "Global Administrator":
-                members = graph.get_all_pages(f"/directoryRoles/{role['id']}/members")
+                members = graph.get_all_pages(f"/directoryRoles/{role['id']}/members?$select={ROLE_MEMBER_SELECT}")
                 ga_count = len(members)
                 break
         return {
@@ -1167,7 +1260,7 @@ def check_min_global_admins(graph, target_config):
         }
     except Exception as e:
         _err = str(e)
-        _status = "failed" if ("403" in _err or "Forbidden" in _err) else "error"
+        _status = "error"
         _rem = ("Grant the required Microsoft Graph API permission and click 'Grant admin consent' in the Azure Portal." if _status == "failed" else "Check the worker logs for details.")
         return {
             "check_id": "AZURE-PRIV-004", "severity": "High",
@@ -1181,20 +1274,28 @@ def check_min_global_admins(graph, target_config):
 def check_password_protection_enabled(graph, target_config):
     """AZURE-IDENTITY-003 — Password protection / smart lockout configured"""
     try:
-        # Check auth methods policy for password protection settings
-        policy = graph.get("/policies/authenticationMethodsPolicy")
+        # Used to pass unconditionally after reading an unrelated policy.
+        rules = _password_rule_settings(graph)
+        try:
+            threshold = int(rules.get("LockoutThreshold") or 10)
+            duration = int(rules.get("LockoutDurationInSeconds") or 60)
+        except ValueError:
+            threshold, duration = 10, 60
+        weak = threshold > 10 or duration < 60
         return {
             "check_id": "AZURE-IDENTITY-003", "severity": "Medium",
-            "status": "passed", "score": 0.0,
-            "affected_resources": [],
-            "evidence": {"policy_retrieved": True},
+            "status": "failed" if weak else "passed", "score": 5.0 if weak else 0.0,
+            "affected_resources": [{"setting": "Smart lockout", "lockout_threshold": threshold,
+                                    "lockout_duration_seconds": duration}] if weak else [],
+            "evidence": {"lockout_threshold": threshold, "lockout_duration_seconds": duration,
+                         "customised": bool(rules.get("_configured"))},
             "risk_description": "Smart lockout protects against brute-force attacks by locking accounts after repeated failed sign-ins.",
             "remediation_steps": "Configure smart lockout in Entra ID → Security → Authentication methods → Password protection. Set threshold to 10 or fewer attempts and lockout duration to 60+ seconds.",
             "estimated_effort": "Low",
         }
     except Exception as e:
         _err = str(e)
-        _status = "failed" if ("403" in _err or "Forbidden" in _err) else "error"
+        _status = "error"
         _rem = ("Grant the required Microsoft Graph API permission and click 'Grant admin consent' in the Azure Portal." if _status == "failed" else "Check the worker logs for details.")
         return {
             "check_id": "AZURE-IDENTITY-003", "severity": "Medium",
@@ -1208,20 +1309,24 @@ def check_password_protection_enabled(graph, target_config):
 def check_banned_password_list(graph, target_config):
     """AZURE-IDENTITY-004 — Custom banned password list configured"""
     try:
-        policy = graph.get("/policies/authenticationStrengthPolicies")
+        # Used to read authenticationStrengthPolicies (unrelated) and pass.
+        rules = _password_rule_settings(graph)
+        enabled = str(rules.get("EnableBannedPasswordCheck", "False")).lower() == "true"
+        words = [w for w in re.split(r"[\t,]", rules.get("BannedPasswordList") or "") if w.strip()]
+        ok = enabled and bool(words)
         return {
             "check_id": "AZURE-IDENTITY-004", "severity": "Low",
-            "status": "passed",
-            "score": 0.0,
-            "affected_resources": [],
-            "evidence": {"checked": True},
+            "status": "passed" if ok else "failed", "score": 0.0 if ok else 2.5,
+            "affected_resources": [] if ok else [{"setting": "Custom banned password list",
+                                                  "enforced": enabled, "entries": len(words)}],
+            "evidence": {"custom_list_enforced": enabled, "custom_list_entries": len(words)},
             "risk_description": "Custom banned password list prevents use of company-specific weak passwords.",
             "remediation_steps": "Add company name, product names and common variations to the banned password list in Password protection settings.",
             "estimated_effort": "Low",
         }
     except Exception as e:
         _err = str(e)
-        _status = "failed" if ("403" in _err or "Forbidden" in _err) else "error"
+        _status = "error"
         _rem = ("Grant the required Microsoft Graph API permission and click 'Grant admin consent' in the Azure Portal." if _status == "failed" else "Check the worker logs for details.")
         return {
             "check_id": "AZURE-IDENTITY-004", "severity": "Low",
@@ -1246,8 +1351,8 @@ def check_no_personal_email_mfa(graph, target_config):
                     upn_domain = u.get("userPrincipalName", "").split("@")[-1]
                     if email and email.split("@")[-1] != upn_domain:
                         personal_email_mfa.append({"user": u.get("displayName"), "personal_email": email})
-            except Exception:
-                pass
+            except Exception as _e:
+                _lookup_failed(_e)
         return {
             "check_id": "AZURE-IDENTITY-005", "severity": "Medium",
             "status": "passed" if not personal_email_mfa else "failed",
@@ -1260,7 +1365,7 @@ def check_no_personal_email_mfa(graph, target_config):
         }
     except Exception as e:
         _err = str(e)
-        _status = "failed" if ("403" in _err or "Forbidden" in _err) else "error"
+        _status = "error"
         _rem = ("Grant the required Microsoft Graph API permission and click 'Grant admin consent' in the Azure Portal." if _status == "failed" else "Check the worker logs for details.")
         return {
             "check_id": "AZURE-IDENTITY-005", "severity": "Medium",
@@ -1287,7 +1392,7 @@ def check_access_reviews_configured(graph, target_config):
         }
     except Exception as e:
         _err = str(e)
-        _status = "failed" if ("403" in _err or "Forbidden" in _err) else "error"
+        _status = "error"
         _rem = ("Grant the required Microsoft Graph API permission and click 'Grant admin consent' in the Azure Portal." if _status == "failed" else "Check the worker logs for details.")
         return {
             "check_id": "AZURE-GOVERNANCE-001", "severity": "High",
@@ -1319,7 +1424,7 @@ def check_entitlement_management(graph, target_config):
         }
     except Exception as e:
         _err = str(e)
-        _status = "failed" if ("403" in _err or "Forbidden" in _err) else "error"
+        _status = "error"
         _rem = ("Grant the required Microsoft Graph API permission and click 'Grant admin consent' in the Azure Portal." if _status == "failed" else "Check the worker logs for details.")
         return {
             "check_id": "AZURE-GOVERNANCE-002", "severity": "Low",
@@ -1354,7 +1459,7 @@ def check_no_stale_guest_accounts(graph, target_config):
         }
     except Exception as e:
         _err = str(e)
-        _status = "failed" if ("403" in _err or "Forbidden" in _err) else "error"
+        _status = "error"
         _rem = ("Grant the required Microsoft Graph API permission and click 'Grant admin consent' in the Azure Portal." if _status == "failed" else "Check the worker logs for details.")
         return {
             "check_id": "AZURE-GUEST-004", "severity": "Medium",
@@ -1388,7 +1493,7 @@ def check_security_defaults_or_ca(graph, target_config):
         }
     except Exception as e:
         _err = str(e)
-        _status = "failed" if ("403" in _err or "Forbidden" in _err) else "error"
+        _status = "error"
         _rem = ("Grant the required Microsoft Graph API permission and click 'Grant admin consent' in the Azure Portal." if _status == "failed" else "Check the worker logs for details.")
         return {
             "check_id": "AZURE-IDENTITY-006", "severity": "High",
@@ -1404,20 +1509,22 @@ def check_authenticator_features_enabled(graph, target_config):
     try:
         policy = graph.get("/policies/authenticationMethodsPolicy/authenticationMethodConfigurations/MicrosoftAuthenticator")
         features = policy.get("featureSettings", {})
-        number_match = features.get("numberMatchingRequiredState", {}).get("state", "disabled")
+        # Microsoft has enforced number matching on every Authenticator push
+        # since May 2023; the policy setting is ignored, and the old check
+        # read a missing key as "disabled" and failed every tenant.
+        number_match = (features.get("numberMatchingRequiredState") or {}).get("state", "default")
         return {
             "check_id": "AZURE-MFA-003", "severity": "High",
-            "status": "passed" if number_match == "enabled" else "failed",
-            "score": 0.0 if number_match == "enabled" else 6.5,
-            "affected_resources": [] if number_match == "enabled" else [{"feature": "Number matching", "state": number_match}],
-            "evidence": {"number_matching": number_match},
+            "status": "passed", "score": 0.0, "affected_resources": [],
+            "evidence": {"number_matching": "enforced by Microsoft for all Authenticator push notifications",
+                         "policy_setting": number_match, "authenticator_state": policy.get("state")},
             "risk_description": "Without number matching, MFA fatigue attacks succeed when users approve unexpected prompts.",
             "remediation_steps": "Enable number matching in Authentication methods → Microsoft Authenticator → Configure.",
             "estimated_effort": "Low",
         }
     except Exception as e:
         _err = str(e)
-        _status = "failed" if ("403" in _err or "Forbidden" in _err) else "error"
+        _status = "error"
         _rem = ("Grant the required Microsoft Graph API permission and click 'Grant admin consent' in the Azure Portal." if _status == "failed" else "Check the worker logs for details.")
         return {
             "check_id": "AZURE-MFA-003", "severity": "High",
@@ -1455,14 +1562,14 @@ def check_sms_mfa_discouraged(graph, target_config):
         for role in roles:
             if role.get("displayName") not in {"Global Administrator", "Security Administrator"}:
                 continue
-            members = graph.get_all_pages(f"/directoryRoles/{role['id']}/members")
+            members = graph.get_all_pages(f"/directoryRoles/{role['id']}/members?$select={ROLE_MEMBER_SELECT}")
             for m in members:
                 try:
                     methods = graph.get_all_pages(f"/users/{m['id']}/authentication/phoneMethods")
                     if methods:
                         sms_admins.append({"user": m.get("displayName"), "upn": m.get("userPrincipalName"), "role": role.get("displayName")})
-                except Exception:
-                    pass
+                except Exception as _e:
+                    _lookup_failed(_e)
         return {
             "check_id": "AZURE-MFA-005", "severity": "Medium",
             "status": "passed" if not sms_admins else "failed",
@@ -1475,7 +1582,7 @@ def check_sms_mfa_discouraged(graph, target_config):
         }
     except Exception as e:
         _err = str(e)
-        _status = "failed" if ("403" in _err or "Forbidden" in _err) else "error"
+        _status = "error"
         _rem = ("Grant the required Microsoft Graph API permission and click 'Grant admin consent' in the Azure Portal." if _status == "failed" else "Check the worker logs for details.")
         return {
             "check_id": "AZURE-MFA-005", "severity": "Medium",
@@ -1503,7 +1610,7 @@ def check_pim_access_reviews(graph, target_config):
         }
     except Exception as e:
         _err = str(e)
-        _status = "failed" if ("403" in _err or "Forbidden" in _err) else "error"
+        _status = "error"
         _rem = ("Grant the required Microsoft Graph API permission and click 'Grant admin consent' in the Azure Portal." if _status == "failed" else "Check the worker logs for details.")
         return {
             "check_id": "AZURE-PIM-002", "severity": "High",
@@ -1517,7 +1624,7 @@ def check_pim_access_reviews(graph, target_config):
 def check_pim_justification_required(graph, target_config):
     """AZURE-PIM-003 — PIM requires justification for role activation"""
     try:
-        policies = graph.get_all_pages("/policies/roleManagementPolicies?$filter=scopeType eq 'Directory'")
+        policies = graph.get_all_pages("/policies/roleManagementPolicies?$filter=scopeId eq '/' and scopeType eq 'DirectoryRole'&$expand=rules")
         no_justification = []
         for policy in policies:
             rules = policy.get("rules", [])
@@ -1537,7 +1644,7 @@ def check_pim_justification_required(graph, target_config):
         }
     except Exception as e:
         _err = str(e)
-        _status = "failed" if ("403" in _err or "Forbidden" in _err) else "error"
+        _status = "error"
         _rem = ("Grant the required Microsoft Graph API permission and click 'Grant admin consent' in the Azure Portal." if _status == "failed" else "Check the worker logs for details.")
         return {
             "check_id": "AZURE-PIM-003", "severity": "Medium",
@@ -1565,7 +1672,7 @@ def check_diagnostic_settings_configured(graph, target_config):
         }
     except Exception as e:
         _err = str(e)
-        _status = "failed" if ("403" in _err or "Forbidden" in _err) else "error"
+        _status = "error"
         _rem = ("Grant the required Microsoft Graph API permission and click 'Grant admin consent' in the Azure Portal." if _status == "failed" else "Check the worker logs for details.")
         return {
             "check_id": "AZURE-MONITORING-001", "severity": "High",
@@ -1593,7 +1700,7 @@ def check_identity_protection_enabled(graph, target_config):
         }
     except Exception as e:
         _err = str(e)
-        _status = "failed" if ("403" in _err or "Forbidden" in _err) else "error"
+        _status = "error"
         _rem = ("Grant the required Microsoft Graph API permission and click 'Grant admin consent' in the Azure Portal." if _status == "failed" else "Check the worker logs for details.")
         return {
             "check_id": "AZURE-MONITORING-002", "severity": "High",
@@ -1621,7 +1728,7 @@ def check_risky_users_addressed(graph, target_config):
         }
     except Exception as e:
         _err = str(e)
-        _status = "failed" if ("403" in _err or "Forbidden" in _err) else "error"
+        _status = "error"
         _rem = ("Grant the required Microsoft Graph API permission and click 'Grant admin consent' in the Azure Portal." if _status == "failed" else "Check the worker logs for details.")
         return {
             "check_id": "AZURE-MONITORING-003", "severity": "Critical",
@@ -1650,7 +1757,7 @@ def check_app_requires_approved_publisher(graph, target_config):
         }
     except Exception as e:
         _err = str(e)
-        _status = "failed" if ("403" in _err or "Forbidden" in _err) else "error"
+        _status = "error"
         _rem = ("Grant the required Microsoft Graph API permission and click 'Grant admin consent' in the Azure Portal." if _status == "failed" else "Check the worker logs for details.")
         return {
             "check_id": "AZURE-APP-002", "severity": "Medium",
@@ -1693,7 +1800,7 @@ def check_applications_using_delegated_permissions(graph, target_config):
         }
     except Exception as e:
         _err = str(e)
-        _status = "failed" if ("403" in _err or "Forbidden" in _err) else "error"
+        _status = "error"
         _rem = ("Grant the required Microsoft Graph API permission and click 'Grant admin consent' in the Azure Portal." if _status == "failed" else "Check the worker logs for details.")
         return {
             "check_id": "AZURE-APP-003", "severity": "High",
@@ -1707,15 +1814,19 @@ def check_applications_using_delegated_permissions(graph, target_config):
 def check_service_principal_owned_by_users(graph, target_config):
     """AZURE-APP-004 — Service principals have designated owners"""
     try:
-        sps = graph.get_all_pages("/servicePrincipals?$select=id,displayName&$filter=accountEnabled eq true")
+        sps = graph.get_all_pages("/servicePrincipals?$select=id,displayName,appOwnerOrganizationId,servicePrincipalType&$filter=accountEnabled eq true")
+        # Microsoft's first-party apps and managed identities have no owners
+        # by design; only the tenant's own and third-party apps are checked.
+        sps = [sp for sp in sps if not _is_microsoft_sp(sp)
+               and sp.get("servicePrincipalType", "Application") == "Application"]
         no_owner_sps = []
         for sp in sps[:50]:  # limit to avoid rate limiting
             try:
                 owners = graph.get_all_pages(f"/servicePrincipals/{sp['id']}/owners")
-                if not owners and not sp.get("displayName", "").startswith("Microsoft"):
+                if not owners:
                     no_owner_sps.append({"sp": sp.get("displayName"), "id": sp.get("id")})
-            except Exception:
-                pass
+            except Exception as _e:
+                _lookup_failed(_e)
         return {
             "check_id": "AZURE-APP-004", "severity": "Medium",
             "status": "passed" if not no_owner_sps else "failed",
@@ -1728,7 +1839,7 @@ def check_service_principal_owned_by_users(graph, target_config):
         }
     except Exception as e:
         _err = str(e)
-        _status = "failed" if ("403" in _err or "Forbidden" in _err) else "error"
+        _status = "error"
         _rem = ("Grant the required Microsoft Graph API permission and click 'Grant admin consent' in the Azure Portal." if _status == "failed" else "Check the worker logs for details.")
         return {
             "check_id": "AZURE-APP-004", "severity": "Medium",
@@ -1740,13 +1851,27 @@ def check_service_principal_owned_by_users(graph, target_config):
         }
 
 def check_no_users_with_default_role_only(graph, target_config):
-    """AZURE-IDENTITY-007 — Users without any role assigned (audit)"""
+    """AZURE-IDENTITY-007 — Enabled member accounts have a licence"""
     try:
-        users = graph.get_all_pages("/users?$select=id,displayName,userPrincipalName,assignedLicenses&$filter=accountEnabled eq true")
+        skus = graph.get_all_pages("/subscribedSkus?$select=skuPartNumber")
+        if not skus:
+            # On a tenant with no subscriptions every user is unlicensed;
+            # that says nothing about stale accounts.
+            return {
+                "check_id": "AZURE-IDENTITY-007", "severity": "Low",
+                "status": "not_applicable", "score": 0.0, "affected_resources": [],
+                "evidence": {"subscribed_skus": 0},
+                "risk_description": "The tenant has no licences, so an unlicensed account isn't a sign of a stale one.",
+                "remediation_steps": "Nothing to do. Use AZURE-IDENTITY-STALE (sign-in activity) to find stale accounts.",
+                "estimated_effort": "Low",
+            }
+        users = graph.get_all_pages("/users?$select=id,displayName,userPrincipalName,assignedLicenses,userType&$filter=accountEnabled eq true")
+        # Guests are licensed in their home tenant.
         no_license = [
             {"user": u.get("displayName"), "upn": u.get("userPrincipalName")}
             for u in users
-            if not u.get("assignedLicenses") and not u.get("userPrincipalName", "").endswith("@outlook.com")
+            if not u.get("assignedLicenses") and u.get("userType") != "Guest"
+            and "#EXT#" not in (u.get("userPrincipalName") or "")
         ]
         return {
             "check_id": "AZURE-IDENTITY-007", "severity": "Low",
@@ -1760,7 +1885,7 @@ def check_no_users_with_default_role_only(graph, target_config):
         }
     except Exception as e:
         _err = str(e)
-        _status = "failed" if ("403" in _err or "Forbidden" in _err) else "error"
+        _status = "error"
         _rem = ("Grant the required Microsoft Graph API permission and click 'Grant admin consent' in the Azure Portal." if _status == "failed" else "Check the worker logs for details.")
         return {
             "check_id": "AZURE-IDENTITY-007", "severity": "Low",
@@ -1784,7 +1909,7 @@ def check_break_glass_accounts_exist(graph, target_config):
             ga_members = []
             for role in roles:
                 if role.get("displayName") == "Global Administrator":
-                    ga_members = graph.get_all_pages(f"/directoryRoles/{role['id']}/members")
+                    ga_members = graph.get_all_pages(f"/directoryRoles/{role['id']}/members?$select={ROLE_MEMBER_SELECT}")
                     break
             has_bg = any(
                 any(kw in m.get("displayName", "").lower() for kw in ["break", "emergency", "glass", "bg-", "bga"])
@@ -1802,7 +1927,7 @@ def check_break_glass_accounts_exist(graph, target_config):
         }
     except Exception as e:
         _err = str(e)
-        _status = "failed" if ("403" in _err or "Forbidden" in _err) else "error"
+        _status = "error"
         _rem = ("Grant the required Microsoft Graph API permission and click 'Grant admin consent' in the Azure Portal." if _status == "failed" else "Check the worker logs for details.")
         return {
             "check_id": "AZURE-BG-001", "severity": "Critical",
@@ -1829,7 +1954,7 @@ def check_group_expiration_policy(graph, target_config):
         }
     except Exception as e:
         _err = str(e)
-        _status = "failed" if ("403" in _err or "Forbidden" in _err) else "error"
+        _status = "error"
         _rem = ("Grant the required Microsoft Graph API permission and click 'Grant admin consent' in the Azure Portal." if _status == "failed" else "Check the worker logs for details.")
         return {
             "check_id": "AZURE-GROUP-001", "severity": "Low",
@@ -1846,7 +1971,7 @@ def check_no_nested_groups_with_admin(graph, target_config):
         roles = graph.get_all_pages("/directoryRoles")
         nested_groups = []
         for role in roles:
-            members = graph.get_all_pages(f"/directoryRoles/{role['id']}/members")
+            members = graph.get_all_pages(f"/directoryRoles/{role['id']}/members?$select={ROLE_MEMBER_SELECT}")
             for m in members:
                 if m.get("@odata.type") == "#microsoft.graph.group":
                     nested_groups.append({"group": m.get("displayName"), "role": role.get("displayName")})
@@ -1862,7 +1987,7 @@ def check_no_nested_groups_with_admin(graph, target_config):
         }
     except Exception as e:
         _err = str(e)
-        _status = "failed" if ("403" in _err or "Forbidden" in _err) else "error"
+        _status = "error"
         _rem = ("Grant the required Microsoft Graph API permission and click 'Grant admin consent' in the Azure Portal." if _status == "failed" else "Check the worker logs for details.")
         return {
             "check_id": "AZURE-GROUP-002", "severity": "High",
@@ -1890,7 +2015,7 @@ def check_dynamic_groups_configured(graph, target_config):
         }
     except Exception as e:
         _err = str(e)
-        _status = "failed" if ("403" in _err or "Forbidden" in _err) else "error"
+        _status = "error"
         _rem = ("Grant the required Microsoft Graph API permission and click 'Grant admin consent' in the Azure Portal." if _status == "failed" else "Check the worker logs for details.")
         return {
             "check_id": "AZURE-GROUP-003", "severity": "Low",
@@ -1911,8 +2036,8 @@ def check_owners_not_excessive(graph, target_config):
                 owners = graph.get_all_pages(f"/groups/{g['id']}/owners")
                 if len(owners) > 5:
                     excess_owner_groups.append({"group": g.get("displayName"), "owner_count": len(owners)})
-            except Exception:
-                pass
+            except Exception as _e:
+                _lookup_failed(_e)
         return {
             "check_id": "AZURE-GROUP-004", "severity": "Low",
             "status": "passed" if not excess_owner_groups else "failed",
@@ -1925,7 +2050,7 @@ def check_owners_not_excessive(graph, target_config):
         }
     except Exception as e:
         _err = str(e)
-        _status = "failed" if ("403" in _err or "Forbidden" in _err) else "error"
+        _status = "error"
         _rem = ("Grant the required Microsoft Graph API permission and click 'Grant admin consent' in the Azure Portal." if _status == "failed" else "Check the worker logs for details.")
         return {
             "check_id": "AZURE-GROUP-004", "severity": "Low",
@@ -1952,7 +2077,7 @@ def check_no_high_risk_signins_unresolved(graph, target_config):
         }
     except Exception as e:
         _err = str(e)
-        _status = "failed" if ("403" in _err or "Forbidden" in _err) else "error"
+        _status = "error"
         _rem = ("Grant the required Microsoft Graph API permission and click 'Grant admin consent' in the Azure Portal." if _status == "failed" else "Check the worker logs for details.")
         return {
             "check_id": "AZURE-RISK-002", "severity": "Critical",
@@ -1980,7 +2105,7 @@ def check_tenant_restrictions_configured(graph, target_config):
         }
     except Exception as e:
         _err = str(e)
-        _status = "failed" if ("403" in _err or "Forbidden" in _err) else "error"
+        _status = "error"
         _rem = ("Grant the required Microsoft Graph API permission and click 'Grant admin consent' in the Azure Portal." if _status == "failed" else "Check the worker logs for details.")
         return {
             "check_id": "AZURE-IDENTITY-008", "severity": "Medium",
@@ -2008,7 +2133,7 @@ def check_authentication_strength_policies(graph, target_config):
         }
     except Exception as e:
         _err = str(e)
-        _status = "failed" if ("403" in _err or "Forbidden" in _err) else "error"
+        _status = "error"
         _rem = ("Grant the required Microsoft Graph API permission and click 'Grant admin consent' in the Azure Portal." if _status == "failed" else "Check the worker logs for details.")
         return {
             "check_id": "AZURE-MFA-007", "severity": "Low",
@@ -2032,8 +2157,8 @@ def check_no_disabled_users_with_roles(graph, target_config):
                     if not user.get("accountEnabled"):
                         disabled_with_roles.append({"user": user.get("displayName"), "upn": user.get("userPrincipalName"),
                                                     "role": a.get("roleDefinition", {}).get("displayName")})
-                except Exception:
-                    pass
+                except Exception as _e:
+                    _lookup_failed(_e)
         return {
             "check_id": "AZURE-IDENTITY-009", "severity": "High",
             "status": "passed" if not disabled_with_roles else "failed",
@@ -2046,7 +2171,7 @@ def check_no_disabled_users_with_roles(graph, target_config):
         }
     except Exception as e:
         _err = str(e)
-        _status = "failed" if ("403" in _err or "Forbidden" in _err) else "error"
+        _status = "error"
         _rem = ("Grant the required Microsoft Graph API permission and click 'Grant admin consent' in the Azure Portal." if _status == "failed" else "Check the worker logs for details.")
         return {
             "check_id": "AZURE-IDENTITY-009", "severity": "High",
@@ -2082,7 +2207,7 @@ def check_no_app_with_all_permissions(graph, target_config):
         }
     except Exception as e:
         _err = str(e)
-        _status = "failed" if ("403" in _err or "Forbidden" in _err) else "error"
+        _status = "error"
         _rem = ("Grant the required Microsoft Graph API permission and click 'Grant admin consent' in the Azure Portal." if _status == "failed" else "Check the worker logs for details.")
         return {
             "check_id": "AZURE-APP-007", "severity": "High",
@@ -2150,7 +2275,7 @@ def check_no_accounts_with_no_mfa_registered(graph, target_config):
         }
     except Exception as e:
         _err = str(e)
-        _status = "failed" if ("403" in _err or "Forbidden" in _err) else "error"
+        _status = "error"
         _rem = ("Grant the required Microsoft Graph API permission and click 'Grant admin consent' in the Azure Portal." if _status == "failed" else "Check the worker logs for details.")
         return {
             "check_id": "AZURE-MFA-008", "severity": "High",
@@ -2181,7 +2306,7 @@ def check_passwordless_adoption(graph, target_config):
         }
     except Exception as e:
         _err = str(e)
-        _status = "failed" if ("403" in _err or "Forbidden" in _err) else "error"
+        _status = "error"
         _rem = ("Grant the required Microsoft Graph API permission and click 'Grant admin consent' in the Azure Portal." if _status == "failed" else "Check the worker logs for details.")
         return {
             "check_id": "AZURE-MFA-009", "severity": "Low",
@@ -2260,12 +2385,28 @@ def _policy_blocks_legacy_auth(policy: dict) -> bool:
 
 
 def _security_defaults_enabled(graph) -> bool:
-    try:
-        sd = graph.get("/policies/identitySecurityDefaultsEnforcementPolicy")
-        return bool(sd.get("isEnabled", False))
-    except Exception as e:
-        log.warning(f"Could not read security defaults: {e}")
-        return False
+    # Errors propagate: reading "unknown" as "off" made the caller fail the
+    # tenant on data it never saw.
+    sd = graph.get("/policies/identitySecurityDefaultsEnforcementPolicy")
+    return bool(sd.get("isEnabled", False))
+
+
+PASSWORD_RULE_TEMPLATE_ID = "5cf42378-d67d-4f36-ba46-e8b86229381d"
+# What Entra uses when no "Password Rule Settings" object exists.
+PASSWORD_RULE_DEFAULTS = {"LockoutThreshold": "10", "LockoutDurationInSeconds": "60",
+                          "EnableBannedPasswordCheck": "False", "BannedPasswordList": ""}
+
+
+def _password_rule_settings(graph) -> dict:
+    """Smart lockout and custom banned password settings (directory setting
+    from the "Password Rule Settings" template), with Entra's defaults for
+    anything not set."""
+    values = dict(PASSWORD_RULE_DEFAULTS)
+    for setting in graph.get_all_pages("/groupSettings"):
+        if setting.get("templateId") == PASSWORD_RULE_TEMPLATE_ID:
+            values.update({v.get("name"): v.get("value") for v in setting.get("values") or [] if v.get("name")})
+            values["_configured"] = True
+    return values
 
 
 def check_ca_mfa_all_users_v2(graph, target_config):
@@ -2408,7 +2549,7 @@ def check_federated_domain_trust(graph, target_config):
         }
     except Exception as e:
         _err = str(e)
-        _status = "failed" if ("403" in _err or "Forbidden" in _err) else "error"
+        _status = "error"
         return {"check_id": "AZURE-FED-001", "severity": "Critical", "status": _status,
                 "score": 0.0, "affected_resources": [], "evidence": {"error": _err},
                 "risk_description": "Could not check domain federation configuration.",
@@ -2443,7 +2584,7 @@ def check_unverified_domains(graph, target_config):
         }
     except Exception as e:
         _err = str(e)
-        _status = "failed" if ("403" in _err or "Forbidden" in _err) else "error"
+        _status = "error"
         return {"check_id": "AZURE-FED-002", "severity": "Medium", "status": _status,
                 "score": 0.0, "affected_resources": [], "evidence": {"error": _err},
                 "risk_description": "Could not check domain verification status.",
@@ -2488,7 +2629,7 @@ def check_identity_protection_licensed(graph, target_config):
         }
     except Exception as e:
         _err = str(e)
-        _status = "failed" if ("403" in _err or "Forbidden" in _err) else "error"
+        _status = "error"
         return {"check_id": "AZURE-RISK-LICENSE", "severity": "High", "status": _status,
                 "score": 0.0, "affected_resources": [], "evidence": {"error": _err},
                 "risk_description": "Could not check tenant licensing.",
@@ -2540,7 +2681,7 @@ def check_certificate_based_auth_trust(graph, target_config):
         }
     except Exception as e:
         _err = str(e)
-        _status = "failed" if ("403" in _err or "Forbidden" in _err) else "error"
+        _status = "error"
         return {"check_id": "AZURE-CBA-001", "severity": "High", "status": _status,
                 "score": 0.0, "affected_resources": [], "evidence": {"error": _err},
                 "risk_description": "Could not check certificate-based auth configuration.",
@@ -2618,7 +2759,7 @@ def check_active_oauth_grants_dangerous_scopes(graph, target_config):
         }
     except Exception as e:
         _err = str(e)
-        _status = "failed" if ("403" in _err or "Forbidden" in _err) else "error"
+        _status = "error"
         return {"check_id": "AZURE-CONSENT-002", "severity": "Critical", "status": _status,
                 "score": 0.0, "affected_resources": [], "evidence": {"error": _err},
                 "risk_description": "Could not audit active OAuth grants.",
@@ -2656,8 +2797,8 @@ def check_break_glass_signin_frequency(graph, target_config):
                     last_dt = datetime.fromisoformat(last.replace("Z", "+00:00"))
                     if last_dt > cutoff:
                         recent_signins.append({"user": u.get("displayName"), "last_signin": last})
-            except Exception:
-                pass
+            except Exception as _e:
+                _lookup_failed(_e)
         return {
             "check_id": "AZURE-BG-SIGNIN-FREQ", "severity": "Medium",
             "status": "passed" if not recent_signins else "failed",
@@ -2680,7 +2821,7 @@ def check_break_glass_signin_frequency(graph, target_config):
         }
     except Exception as e:
         _err = str(e)
-        _status = "failed" if ("403" in _err or "Forbidden" in _err) else "error"
+        _status = "error"
         return {"check_id": "AZURE-BG-SIGNIN-FREQ", "severity": "Medium", "status": _status,
                 "score": 0.0, "affected_resources": [], "evidence": {"error": _err},
                 "risk_description": "Could not check break glass sign-in activity.",
@@ -2689,7 +2830,8 @@ def check_break_glass_signin_frequency(graph, target_config):
 
 
 # ── Result validation ─────────────────────────────────────────────────────────
-VALID_STATUSES = ("passed", "failed", "error")
+# not_applicable: the control needs a licence the tenant doesn't have.
+VALID_STATUSES = ("passed", "failed", "error", "not_applicable")
 VALID_SEVERITIES = ("Critical", "High", "Medium", "Low")
 VALID_EFFORTS = ("Low", "Moderate", "High")
 MAX_AFFECTED_RESOURCES = 500
@@ -2763,6 +2905,132 @@ def normalize_result(result, check_name):
     if problems:
         log.warning(f"Check {check_name} ({out['check_id']}) returned invalid values, coerced: {'; '.join(problems)}")
     return out
+
+
+# ── Licences and checks that could not run ────────────────────────────────────
+# Checks whose control only exists with a Microsoft Entra ID P1 or P2 licence.
+# On a tenant without it the control can't be configured, and Graph refuses
+# the data with a 403, so reporting them as failed (or as passing on an empty
+# policy list) was noise. They are reported as not_applicable instead. The
+# licence findings themselves (AZURE-IDENTITY-012, AZURE-RISK-LICENSE) still
+# report the missing licence.
+LICENCE_REQUIREMENTS = {
+    **dict.fromkeys([
+        # Conditional Access
+        "AZURE-CA-001", "AZURE-CA-003", "AZURE-CA-006", "AZURE-CA-010", "AZURE-CA-011",
+        "AZURE-CA-012", "AZURE-CA-013", "AZURE-CA-014", "AZURE-CA-015", "AZURE-CA-017",
+        "AZURE-CA-BLOCKEXCL", "AZURE-CA-DIRSYNC", "AZURE-CA-EXCLUSIONS", "AZURE-CA-GUESTSESSION",
+        "AZURE-CA-MSOL", "AZURE-CA-UNMGDSESSION", "AZURE-MFA-004", "AZURE-MFA-007",
+        # Sign-in logs, signInActivity and registration reports
+        "AZURE-MONITORING-001", "AZURE-MONITORING-005", "AZURE-MONITORING-006",
+        "AZURE-MONITORING-LOCKOUT", "AZURE-MFA-008", "AZURE-MFA-009", "AZURE-IDENTITY-STALE",
+        "AZURE-STALE-001", "AZURE-BG-SIGNIN-FREQ",
+        # Other P1 features
+        "AZURE-IDENTITY-001", "AZURE-IDENTITY-002", "AZURE-IDENTITY-004", "AZURE-IDENTITY-010",
+        "AZURE-GROUP-001", "AZURE-GROUP-003",
+    ], "P1"),
+    **dict.fromkeys([
+        # Identity Protection
+        "AZURE-CA-004", "AZURE-CA-005", "AZURE-CA-008", "AZURE-CA-ADMINRISK", "AZURE-CA-SECREG",
+        "AZURE-RISK-001", "AZURE-RISK-002", "AZURE-RISK-STALE", "AZURE-MONITORING-002",
+        "AZURE-MONITORING-003", "AZURE-APP-WORKLOADRISK",
+        # PIM and identity governance
+        "AZURE-PIM-001", "AZURE-PIM-002", "AZURE-PIM-003", "AZURE-PIM-004", "AZURE-PIM-2APPROVERS",
+        "AZURE-PIM-APPROVER", "AZURE-PIM-DURATION", "AZURE-PIM-MFA",
+        "AZURE-GOVERNANCE-001", "AZURE-GOVERNANCE-002",
+    ], "P2"),
+}
+
+_P1_PLANS = {"AAD_PREMIUM", "AAD_PREMIUM_P2"}
+_P2_PLANS = {"AAD_PREMIUM_P2"}
+
+
+def detect_licences(graph):
+    """{"P1": bool, "P2": bool} from the tenant's subscriptions, or None if
+    they can't be read (then no check is marked not_applicable)."""
+    try:
+        skus = graph.get_all_pages("/subscribedSkus?$select=skuPartNumber,capabilityStatus,servicePlans")
+    except Exception as e:
+        log.warning("Could not read subscribed SKUs, licence-dependent checks run as usual: %s", e)
+        return None
+    plans = {
+        plan.get("servicePlanName")
+        for sku in skus if sku.get("capabilityStatus") in ("Enabled", "Warning")
+        for plan in (sku.get("servicePlans") or [])
+        if plan.get("provisioningStatus") != "Disabled"
+    }
+    return {"P1": bool(plans & _P1_PLANS), "P2": bool(plans & _P2_PLANS)}
+
+
+# Graph error codes that mean "this tenant's licence doesn't include the
+# feature" (seen on a free tenant: PIM APIs return 400 AadPremiumLicenseRequired,
+# sign-in logs return 403 Authentication_RequestFromNonPremiumTenantOrB2CTenant).
+LICENCE_ERROR_CODES = ("AadPremiumLicenseRequired", "Authentication_RequestFromNonPremiumTenantOrB2CTenant")
+
+
+def graph_error_help(error_text):
+    """Remediation for a check that couldn't read what it needed."""
+    err = str(error_text or "")
+    if any(code in err for code in LICENCE_ERROR_CODES):
+        return f"This tenant's licence doesn't include the feature this check reads. Graph said: {err}"
+    if "Graph 403" in err or "403" in err or "Forbidden" in err:
+        return ("Microsoft Graph refused the request (403). Either the app registration is missing a "
+                "permission (re-run Setup-EntraGuardSPN.ps1, or add it under API permissions and click "
+                "'Grant admin consent'), or the feature needs a licence this tenant doesn't have. "
+                f"Graph said: {err}")
+    if "Graph 401" in err or "401" in err:
+        return f"Microsoft Graph rejected the credentials (401). Check AZURE_CLIENT_ID and AZURE_CLIENT_SECRET. Graph said: {err}"
+    if "Graph 400" in err:
+        return ("Microsoft Graph rejected the query (400). This is an EntraGuard bug: please report it at "
+                f"https://github.com/jahmed-cloud/entra-guard/issues with this message: {err}")
+    return f"The check could not complete. Check the worker logs. Details: {err}"
+
+
+def apply_scan_context(result, licences):
+    """Second pass over a normalised result, using what the scan knows about
+    the tenant. Never turns a result into "passed"."""
+    need = LICENCE_REQUIREMENTS.get(result["check_id"])
+    error = result["evidence"].get("error")
+    if need and licences is None and any(code in str(error or "") for code in LICENCE_ERROR_CODES):
+        # Licences unknown, but Graph itself said the licence is missing.
+        licences = {"P1": need != "P1", "P2": False}
+    if need and licences is not None and not licences.get(need):
+        return {
+            **result, "status": "not_applicable", "score": 0.0, "affected_resources": [],
+            "evidence": {"requires": f"Microsoft Entra ID {need}", "tenant_licences": licences,
+                         "result_without_licence": result["status"],
+                         **({"graph_error": str(error)[:500]} if error else {})},
+            "risk_description": (f"This control needs Microsoft Entra ID {need}, which this tenant doesn't "
+                                 "have, so it can't be configured or checked here."),
+            "remediation_steps": (f"Nothing to do unless you license Microsoft Entra ID {need}. Without it, "
+                                  "keep security defaults turned on: they give every account MFA and block "
+                                  "legacy authentication."),
+        }
+    if error and result["status"] in ("failed", "error"):
+        # A check that couldn't read the tenant is a coverage gap, not a
+        # weakness: older checks reported a 403 as "failed".
+        return {**result, "status": "error", "score": 0.0,
+                "risk_description": "This check could not read the data it needs, so the result is unknown.",
+                "remediation_steps": graph_error_help(error)}
+    return result
+
+
+def _check_id_of(check_fn):
+    doc = (check_fn.__doc__ or "").strip()
+    first = doc.split()[0] if doc else ""
+    return first if first.startswith("AZURE-") else None
+
+
+def error_result(check_fn, exc):
+    """A finding for a check that raised, so it shows up as "error" on the
+    dashboard instead of silently missing from the scan."""
+    check_id = _check_id_of(check_fn)
+    if not check_id:
+        return None
+    return {"check_id": check_id, "severity": "Medium", "status": "error", "score": 0.0,
+            "affected_resources": [], "evidence": {"error": str(exc)[:1000]},
+            "risk_description": "This check could not complete, so the result is unknown.",
+            "remediation_steps": graph_error_help(str(exc)), "estimated_effort": "Low"}
 
 
 ALL_CHECKS = [
@@ -2895,6 +3163,8 @@ def run_assessment_task(run_id: str, target_id: str):
             conn.commit()
             return
         passed = failed = skipped = 0
+        licences = detect_licences(graph)
+        log.info("Scan %s: tenant licences %s", run_id, licences)
 
         # ── Phase 1: run every check, hold results in memory ────────────────
         # AI explanation/false-positive analysis needs to see ALL results
@@ -2904,10 +3174,17 @@ def run_assessment_task(run_id: str, target_id: str):
         all_results = []
         for check_fn in ALL_CHECKS:
             try:
-                result = normalize_result(check_fn(graph, config), check_fn.__name__)
+                try:
+                    raw = check_fn(graph, config)
+                except Exception as e:
+                    import traceback
+                    log.error(f"Check {check_fn.__name__} failed: {e}\n{traceback.format_exc()}")
+                    raw = error_result(check_fn, e)
+                result = normalize_result(raw, check_fn.__name__)
                 if result is None:
                     skipped += 1
                     continue
+                result = apply_scan_context(result, licences)
                 status = result["status"]
                 if status == "passed":
                     passed += 1
@@ -3103,18 +3380,30 @@ def run_scheduled_scan():
 def check_pim_notification_alerts(graph, target_config):
     """AZURE-PIM-004 — PIM sends alerts for role activation"""
     try:
-        alerts = graph.get_all_pages("/privilegedAccess/aadroles/settings")
+        # The old /privilegedAccess/aadroles API is retired (400) and the
+        # check passed unconditionally when it worked. Read the activation
+        # notification rules from the role management policies instead.
+        policies = graph.get_all_pages("/policies/roleManagementPolicies?$filter=scopeId eq '/' and scopeType eq 'DirectoryRole'&$expand=rules")
+        silent = []
+        for policy in policies:
+            for rule in policy.get("rules") or []:
+                if (rule.get("@odata.type") == "#microsoft.graph.unifiedRoleManagementPolicyNotificationRule"
+                        and rule.get("id") == "Notification_Admin_EndUser_Assignment"
+                        and rule.get("isDefaultRecipientsEnabled") is False
+                        and not rule.get("notificationRecipients")):
+                    silent.append({"policy": policy.get("displayName"), "id": policy.get("id")})
         return {
             "check_id": "AZURE-PIM-004", "severity": "Medium",
-            "status": "passed", "score": 0.0, "affected_resources": [],
-            "evidence": {"checked": True},
+            "status": "passed" if not silent else "failed",
+            "score": 4.0 if silent else 0.0, "affected_resources": silent[:20],
+            "evidence": {"policies_checked": len(policies), "without_activation_alerts": len(silent)},
             "risk_description": "PIM role activation without notifications means security teams cannot monitor privileged access in real-time.",
             "remediation_steps": "In PIM → Settings for each role → enable notifications to role assignees and security team on activation.",
             "estimated_effort": "Low",
         }
     except Exception as e:
         _err = str(e)
-        _status = "failed" if ("403" in _err or "Forbidden" in _err) else "error"
+        _status = "error"
         _rem = ("Grant the required Microsoft Graph API permission and click 'Grant admin consent' in the Azure Portal." if _status == "failed" else "Check the worker logs for details.")
         return {
             "check_id": "AZURE-PIM-004", "severity": "Medium",
@@ -3133,7 +3422,7 @@ def check_no_guest_global_admin(graph, target_config):
         guest_admins = []
         for role in roles:
             if role.get("displayName") not in priv: continue
-            for m in graph.get_all_pages(f"/directoryRoles/{role['id']}/members"):
+            for m in graph.get_all_pages(f"/directoryRoles/{role['id']}/members?$select={ROLE_MEMBER_SELECT}"):
                 if m.get("userType") == "Guest":
                     guest_admins.append({"user": m.get("displayName"), "upn": m.get("userPrincipalName"), "role": role.get("displayName")})
         return {
@@ -3148,7 +3437,7 @@ def check_no_guest_global_admin(graph, target_config):
         }
     except Exception as e:
         _err = str(e)
-        _status = "failed" if ("403" in _err or "Forbidden" in _err) else "error"
+        _status = "error"
         _rem = ("Grant the required Microsoft Graph API permission and click 'Grant admin consent' in the Azure Portal." if _status == "failed" else "Check the worker logs for details.")
         return {
             "check_id": "AZURE-GUEST-005", "severity": "Critical",
@@ -3159,17 +3448,32 @@ def check_no_guest_global_admin(graph, target_config):
             "estimated_effort": "Low",
         }
 
+_GENERIC_LOCAL_PARTS = {"admin", "administrator", "root", "sysadmin", "globaladmin", "itadmin", "it",
+                        "helpdesk", "support", "servicedesk", "office", "info", "test", "shared", "team"}
+_SHARED_TOKENS = {"shared", "generic", "service", "svc", "helpdesk", "support", "team", "test", "temp"}
+
+
+def _looks_shared(upn):
+    """True for a UPN whose local part is a generic name (admin@, it-support@,
+    shared.mailbox@), not for a named person's admin account."""
+    local = (upn or "").lower().split("@")[0]
+    if "#ext#" in local:
+        return False  # an external identity belongs to a person elsewhere
+    tokens = [t for t in re.split(r"[._\-+]", local) if t]
+    return local in _GENERIC_LOCAL_PARTS or "".join(tokens) in _GENERIC_LOCAL_PARTS or bool(set(tokens) & _SHARED_TOKENS)
+
+
 def check_no_shared_accounts(graph, target_config):
     """AZURE-IDENTITY-011 — No shared/generic accounts in privileged roles"""
     try:
         roles = graph.get_all_pages("/directoryRoles")
-        shared_keywords = ["shared", "generic", "admin", "service", "system", "team", "helpdesk", "support"]
         shared_admins = []
         for role in roles:
-            for m in graph.get_all_pages(f"/directoryRoles/{role['id']}/members"):
-                upn = m.get("userPrincipalName", "").lower()
-                name = m.get("displayName", "").lower()
-                if any(k in upn or k in name for k in shared_keywords):
+            for m in graph.get_all_pages(f"/directoryRoles/{role['id']}/members?$select={ROLE_MEMBER_SELECT}"):
+                # Substring matching on "admin" flagged every dedicated admin
+                # account ("jane.admin@", "Jane Doe (Admin)"), which is the
+                # recommended practice. Only generic local parts count now.
+                if _looks_shared(m.get("userPrincipalName")):
                     shared_admins.append({"user": m.get("displayName"), "upn": m.get("userPrincipalName"), "role": role.get("displayName")})
         return {
             "check_id": "AZURE-IDENTITY-011", "severity": "High",
@@ -3183,7 +3487,7 @@ def check_no_shared_accounts(graph, target_config):
         }
     except Exception as e:
         _err = str(e)
-        _status = "failed" if ("403" in _err or "Forbidden" in _err) else "error"
+        _status = "error"
         _rem = ("Grant the required Microsoft Graph API permission and click 'Grant admin consent' in the Azure Portal." if _status == "failed" else "Check the worker logs for details.")
         return {
             "check_id": "AZURE-IDENTITY-011", "severity": "High",
@@ -3204,7 +3508,7 @@ def check_privileged_role_count(graph, target_config):
         total_assignments = []
         for role in roles:
             if role.get("displayName") not in priv_roles: continue
-            members = graph.get_all_pages(f"/directoryRoles/{role['id']}/members")
+            members = graph.get_all_pages(f"/directoryRoles/{role['id']}/members?$select={ROLE_MEMBER_SELECT}")
             total_assignments.extend([{"user": m.get("displayName"), "role": role.get("displayName")} for m in members])
         excessive = len(total_assignments) > 20
         return {
@@ -3219,7 +3523,7 @@ def check_privileged_role_count(graph, target_config):
         }
     except Exception as e:
         _err = str(e)
-        _status = "failed" if ("403" in _err or "Forbidden" in _err) else "error"
+        _status = "error"
         _rem = ("Grant the required Microsoft Graph API permission and click 'Grant admin consent' in the Azure Portal." if _status == "failed" else "Check the worker logs for details.")
         return {
             "check_id": "AZURE-PRIV-005", "severity": "Medium",
@@ -3251,7 +3555,7 @@ def check_app_multitenant_disabled(graph, target_config):
         }
     except Exception as e:
         _err = str(e)
-        _status = "failed" if ("403" in _err or "Forbidden" in _err) else "error"
+        _status = "error"
         _rem = ("Grant the required Microsoft Graph API permission and click 'Grant admin consent' in the Azure Portal." if _status == "failed" else "Check the worker logs for details.")
         return {
             "check_id": "AZURE-APP-008", "severity": "High",
@@ -3285,7 +3589,7 @@ def check_app_implicit_flow_disabled(graph, target_config):
         }
     except Exception as e:
         _err = str(e)
-        _status = "failed" if ("403" in _err or "Forbidden" in _err) else "error"
+        _status = "error"
         _rem = ("Grant the required Microsoft Graph API permission and click 'Grant admin consent' in the Azure Portal." if _status == "failed" else "Check the worker logs for details.")
         return {
             "check_id": "AZURE-APP-009", "severity": "Medium",
@@ -3321,7 +3625,7 @@ def check_no_reply_url_wildcards(graph, target_config):
         }
     except Exception as e:
         _err = str(e)
-        _status = "failed" if ("403" in _err or "Forbidden" in _err) else "error"
+        _status = "error"
         _rem = ("Grant the required Microsoft Graph API permission and click 'Grant admin consent' in the Azure Portal." if _status == "failed" else "Check the worker logs for details.")
         return {
             "check_id": "AZURE-APP-010", "severity": "High",
@@ -3350,7 +3654,7 @@ def check_conditional_access_policy_count(graph, target_config):
         }
     except Exception as e:
         _err = str(e)
-        _status = "failed" if ("403" in _err or "Forbidden" in _err) else "error"
+        _status = "error"
         _rem = ("Grant the required Microsoft Graph API permission and click 'Grant admin consent' in the Azure Portal." if _status == "failed" else "Check the worker logs for details.")
         return {
             "check_id": "AZURE-CA-015", "severity": "High",
@@ -3362,26 +3666,28 @@ def check_conditional_access_policy_count(graph, target_config):
         }
 
 def check_directory_role_assignments_reviewed(graph, target_config):
-    """AZURE-PRIV-006 — All directory role assignments are documented"""
+    """AZURE-PRIV-006 — No orphaned directory role assignments"""
     try:
-        assignments = graph.get_all_pages("/roleManagement/directory/roleAssignments?$expand=principal,roleDefinition")
-        undocumented = [
-            {"user": a.get("principal", {}).get("displayName"), "role": a.get("roleDefinition", {}).get("displayName")}
-            for a in assignments
-            if not a.get("roleDefinition", {}).get("description")
+        # Used to pass unconditionally. "Documented" can't be read from
+        # Graph; what can is an assignment whose principal no longer resolves
+        # (deleted user or app), which nobody can account for.
+        assignments = graph.get_privileged_role_assignments()
+        orphaned = [
+            {"principal_id": a.get("principalId"), "role": a.get("roleDefinition", {}).get("displayName")}
+            for a in assignments if not (a.get("principal") or {}).get("id")
         ]
         return {
             "check_id": "AZURE-PRIV-006", "severity": "Low",
-            "status": "passed", "score": 0.0,
-            "affected_resources": [],
-            "evidence": {"total_role_assignments": len(assignments)},
+            "status": "failed" if orphaned else "passed", "score": 3.0 if orphaned else 0.0,
+            "affected_resources": orphaned[:50],
+            "evidence": {"total_role_assignments": len(assignments), "orphaned_assignments": len(orphaned)},
             "risk_description": "Undocumented role assignments create accountability gaps and make it harder to audit who has access to what.",
-            "remediation_steps": "Maintain a register of all privileged role assignments with business justification, assigned date, and review date. Use PIM to enforce justification on activation.",
+            "remediation_steps": "Remove role assignments whose principal no longer exists, and keep a register of all privileged role assignments with business justification and review date.",
             "estimated_effort": "Low",
         }
     except Exception as e:
         _err = str(e)
-        _status = "failed" if ("403" in _err or "Forbidden" in _err) else "error"
+        _status = "error"
         _rem = ("Grant the required Microsoft Graph API permission and click 'Grant admin consent' in the Azure Portal." if _status == "failed" else "Check the worker logs for details.")
         return {
             "check_id": "AZURE-PRIV-006", "severity": "Low",
@@ -3416,7 +3722,7 @@ def check_sign_in_logs_retained(graph, target_config):
         }
     except Exception as e:
         _err = str(e)
-        _status = "failed" if ("403" in _err or "Forbidden" in _err) else "error"
+        _status = "error"
         _rem = ("Grant the required Microsoft Graph API permission and click 'Grant admin consent' in the Azure Portal." if _status == "failed" else "Check the worker logs for details.")
         return {
             "check_id": "AZURE-MONITORING-005", "severity": "High",
@@ -3454,7 +3760,7 @@ def check_emergency_access_monitored(graph, target_config):
         }
     except Exception as e:
         _err = str(e)
-        _status = "failed" if ("403" in _err or "Forbidden" in _err) else "error"
+        _status = "error"
         _rem = ("Grant the required Microsoft Graph API permission and click 'Grant admin consent' in the Azure Portal." if _status == "failed" else "Check the worker logs for details.")
         return {
             "check_id": "AZURE-MONITORING-004", "severity": "Critical",
@@ -3472,7 +3778,7 @@ def check_admin_mfa_methods_strong(graph, target_config):
         weak_mfa_admins = []
         for role in graph.get_all_pages("/directoryRoles"):
             if role.get("displayName") not in priv: continue
-            for m in graph.get_all_pages(f"/directoryRoles/{role['id']}/members"):
+            for m in graph.get_all_pages(f"/directoryRoles/{role['id']}/members?$select={ROLE_MEMBER_SELECT}"):
                 try:
                     methods = graph.get_all_pages(f"/users/{m['id']}/authentication/methods")
                     method_types = [x.get("@odata.type", "").lower() for x in methods]
@@ -3480,8 +3786,8 @@ def check_admin_mfa_methods_strong(graph, target_config):
                     has_sms_only = any("phone" in t for t in method_types) and not has_strong
                     if has_sms_only:
                         weak_mfa_admins.append({"user": m.get("displayName"), "upn": m.get("userPrincipalName")})
-                except Exception:
-                    pass
+                except Exception as _e:
+                    _lookup_failed(_e)
         return {
             "check_id": "AZURE-MFA-010", "severity": "High",
             "status": "passed" if not weak_mfa_admins else "failed",
@@ -3494,7 +3800,7 @@ def check_admin_mfa_methods_strong(graph, target_config):
         }
     except Exception as e:
         _err = str(e)
-        _status = "failed" if ("403" in _err or "Forbidden" in _err) else "error"
+        _status = "error"
         _rem = ("Grant the required Microsoft Graph API permission and click 'Grant admin consent' in the Azure Portal." if _status == "failed" else "Check the worker logs for details.")
         return {
             "check_id": "AZURE-MFA-010", "severity": "High",
@@ -3526,7 +3832,7 @@ def check_license_p2_available(graph, target_config):
         }
     except Exception as e:
         _err = str(e)
-        _status = "failed" if ("403" in _err or "Forbidden" in _err) else "error"
+        _status = "error"
         _rem = ("Grant the required Microsoft Graph API permission and click 'Grant admin consent' in the Azure Portal." if _status == "failed" else "Check the worker logs for details.")
         return {
             "check_id": "AZURE-IDENTITY-012", "severity": "High",
@@ -3556,7 +3862,7 @@ def check_no_legacy_auth_successful(graph, target_config):
         }
     except Exception as e:
         _err = str(e)
-        _status = "failed" if ("403" in _err or "Forbidden" in _err) else "error"
+        _status = "error"
         _rem = ("Grant the required Microsoft Graph API permission and click 'Grant admin consent' in the Azure Portal." if _status == "failed" else "Check the worker logs for details.")
         return {
             "check_id": "AZURE-MONITORING-006", "severity": "High",
@@ -3568,22 +3874,35 @@ def check_no_legacy_auth_successful(graph, target_config):
         }
 
 def check_token_lifetime_policy(graph, target_config):
-    """AZURE-CA-016 — Token lifetime policies configured"""
+    """AZURE-CA-016 — No token lifetime policy extends access tokens"""
     try:
+        # Used to fail every tenant without a token lifetime policy, although
+        # Microsoft's defaults (60-90 minute access tokens) are the safe
+        # state. The risk is a policy that makes tokens live longer.
         policies = graph.get_all_pages("/policies/tokenLifetimePolicies")
+        long_lived = []
+        for p in policies:
+            for definition in p.get("definition") or []:
+                m = re.search(r'"AccessTokenLifetime"\s*:\s*"(?:(\d+)\.)?(\d+):(\d+):(\d+)"', str(definition))
+                if m:
+                    days, hours, minutes = int(m.group(1) or 0), int(m.group(2)), int(m.group(3))
+                    total_minutes = days * 1440 + hours * 60 + minutes
+                    if total_minutes > 60:
+                        long_lived.append({"policy": p.get("displayName"), "id": p.get("id"),
+                                           "access_token_minutes": total_minutes})
         return {
             "check_id": "AZURE-CA-016", "severity": "Low",
-            "status": "passed" if policies else "failed",
-            "score": 0.0 if policies else 2.5,
-            "affected_resources": [] if policies else [{"issue": "No token lifetime policies configured"}],
-            "evidence": {"policies": len(policies)},
-            "risk_description": "Default token lifetimes may be too long for sensitive scenarios. Short-lived tokens limit the window of opportunity if a token is stolen.",
-            "remediation_steps": "Create token lifetime policies for sensitive applications to reduce access token lifetime. Use Continuous Access Evaluation (CAE) as the primary control for session management.",
+            "status": "failed" if long_lived else "passed",
+            "score": 2.5 if long_lived else 0.0,
+            "affected_resources": long_lived,
+            "evidence": {"policies": len(policies), "long_lived_access_tokens": len(long_lived)},
+            "risk_description": "Access tokens that live longer than the default widen the window in which a stolen token works.",
+            "remediation_steps": "Remove token lifetime policies that extend access tokens beyond 1 hour. Use Conditional Access sign-in frequency and Continuous Access Evaluation for session control instead.",
             "estimated_effort": "Low",
         }
     except Exception as e:
         _err = str(e)
-        _status = "failed" if ("403" in _err or "Forbidden" in _err) else "error"
+        _status = "error"
         _rem = ("Grant the required Microsoft Graph API permission and click 'Grant admin consent' in the Azure Portal." if _status == "failed" else "Check the worker logs for details.")
         return {
             "check_id": "AZURE-CA-016", "severity": "Low",
@@ -3613,7 +3932,7 @@ def check_continuous_access_evaluation(graph, target_config):
         }
     except Exception as e:
         _err = str(e)
-        _status = "failed" if ("403" in _err or "Forbidden" in _err) else "error"
+        _status = "error"
         _rem = ("Grant the required Microsoft Graph API permission and click 'Grant admin consent' in the Azure Portal." if _status == "failed" else "Check the worker logs for details.")
         return {
             "check_id": "AZURE-CA-017", "severity": "Medium",
@@ -3651,7 +3970,7 @@ def check_no_expired_service_principal_secrets(graph, target_config):
         }
     except Exception as e:
         _err = str(e)
-        _status = "failed" if ("403" in _err or "Forbidden" in _err) else "error"
+        _status = "error"
         _rem = ("Grant the required Microsoft Graph API permission and click 'Grant admin consent' in the Azure Portal." if _status == "failed" else "Check the worker logs for details.")
         return {
             "check_id": "AZURE-APP-011", "severity": "Medium",
@@ -3663,23 +3982,28 @@ def check_no_expired_service_principal_secrets(graph, target_config):
         }
 
 def check_b2c_policies_reviewed(graph, target_config):
-    """AZURE-IDENTITY-014 — External authentication policies reviewed"""
+    """AZURE-IDENTITY-014 — B2B direct connect not open to all external users"""
     try:
-        policy = graph.get("/policies/crossTenantAccessPolicy")
-        allow_guests = policy.get("allowExternalIdentitiesToLeave", True)
-        allow_email = policy.get("allowDeletedIdentitiesDataRemoval", False)
+        # Used to pass unconditionally. Checks the default cross-tenant
+        # policy: B2B direct connect is blocked by default, and opening it
+        # inbound to all external users lets any tenant's users into Teams
+        # shared channels without a guest account or review.
+        default = graph.get("/policies/crossTenantAccessPolicy/default")
+        inbound = (default.get("b2bDirectConnectInbound") or {}).get("usersAndGroups") or {}
+        targets = [t.get("target") for t in inbound.get("targets") or []]
+        open_inbound = inbound.get("accessType") == "allowed" and "AllUsers" in targets
         return {
             "check_id": "AZURE-IDENTITY-014", "severity": "Low",
-            "status": "passed", "score": 0.0,
-            "affected_resources": [],
-            "evidence": {"allow_external_leave": allow_guests, "external_policy_exists": True},
+            "status": "failed" if open_inbound else "passed", "score": 3.0 if open_inbound else 0.0,
+            "affected_resources": [{"setting": "B2B direct connect inbound", "access": "allowed for all external users"}] if open_inbound else [],
+            "evidence": {"b2b_direct_connect_inbound": inbound.get("accessType"), "targets": targets},
             "risk_description": "External identity policies control how guest users interact with your tenant. Permissive settings can expose internal data.",
-            "remediation_steps": "Review Entra ID → External Identities → External collaboration settings quarterly. Ensure guest permissions are set to restricted access.",
+            "remediation_steps": "In Entra ID → External Identities → Cross-tenant access settings → Default settings, block B2B direct connect inbound and allow it only for named partner organisations.",
             "estimated_effort": "Low",
         }
     except Exception as e:
         _err = str(e)
-        _status = "failed" if ("403" in _err or "Forbidden" in _err) else "error"
+        _status = "error"
         _rem = ("Grant the required Microsoft Graph API permission and click 'Grant admin consent' in the Azure Portal." if _status == "failed" else "Check the worker logs for details.")
         return {
             "check_id": "AZURE-IDENTITY-014", "severity": "Low",
@@ -3698,7 +4022,7 @@ def check_privileged_role_separation(graph, target_config):
         dual_role_users = []
         for role in roles:
             if role.get("displayName") not in priv_names: continue
-            for m in graph.get_all_pages(f"/directoryRoles/{role['id']}/members"):
+            for m in graph.get_all_pages(f"/directoryRoles/{role['id']}/members?$select={ROLE_MEMBER_SELECT}"):
                 upn = m.get("userPrincipalName", "")
                 # Check if admin UPN looks like a regular work account (not a dedicated admin account)
                 if upn and not any(x in upn.lower() for x in ["-adm", "_adm", "admin@", ".admin@", "adm.", "priv"]):
@@ -3715,7 +4039,7 @@ def check_privileged_role_separation(graph, target_config):
         }
     except Exception as e:
         _err = str(e)
-        _status = "failed" if ("403" in _err or "Forbidden" in _err) else "error"
+        _status = "error"
         _rem = ("Grant the required Microsoft Graph API permission and click 'Grant admin consent' in the Azure Portal." if _status == "failed" else "Check the worker logs for details.")
         return {
             "check_id": "AZURE-PRIV-007", "severity": "High",
@@ -3744,7 +4068,7 @@ def check_app_registration_count(graph, target_config):
         }
     except Exception as e:
         _err = str(e)
-        _status = "failed" if ("403" in _err or "Forbidden" in _err) else "error"
+        _status = "error"
         _rem = ("Grant the required Microsoft Graph API permission and click 'Grant admin consent' in the Azure Portal." if _status == "failed" else "Check the worker logs for details.")
         return {
             "check_id": "AZURE-APP-012", "severity": "Low",
@@ -3773,7 +4097,7 @@ def check_mfa_fraud_alert(graph, target_config):
         }
     except Exception as e:
         _err = str(e)
-        _status = "failed" if ("403" in _err or "Forbidden" in _err) else "error"
+        _status = "error"
         _rem = ("Grant the required Microsoft Graph API permission and click 'Grant admin consent' in the Azure Portal." if _status == "failed" else "Check the worker logs for details.")
         return {
             "check_id": "AZURE-MFA-011", "severity": "Medium",
@@ -3794,8 +4118,8 @@ def check_group_owners_exist(graph, target_config):
                 owners = graph.get_all_pages(f"/groups/{g['id']}/owners")
                 if not owners:
                     no_owner_groups.append({"group": g.get("displayName"), "id": g.get("id")})
-            except Exception:
-                pass
+            except Exception as _e:
+                _lookup_failed(_e)
         return {
             "check_id": "AZURE-GROUP-006", "severity": "Medium",
             "status": "passed" if not no_owner_groups else "failed",
@@ -3808,7 +4132,7 @@ def check_group_owners_exist(graph, target_config):
         }
     except Exception as e:
         _err = str(e)
-        _status = "failed" if ("403" in _err or "Forbidden" in _err) else "error"
+        _status = "error"
         _rem = ("Grant the required Microsoft Graph API permission and click 'Grant admin consent' in the Azure Portal." if _status == "failed" else "Check the worker logs for details.")
         return {
             "check_id": "AZURE-GROUP-006", "severity": "Medium",
@@ -3875,7 +4199,7 @@ def check_block_dirsync_untrusted(graph, target_config):
         }
     except Exception as e:
         _err = str(e)
-        _status = "failed" if ("403" in _err or "Forbidden" in _err) else "error"
+        _status = "error"
         _rem = ("Grant the required Microsoft Graph API permission and click 'Grant admin consent' in the Azure Portal." if _status == "failed" else "Check the worker logs for details.")
         return {
             "check_id": "AZURE-CA-DIRSYNC", "severity": "High",
@@ -3889,7 +4213,7 @@ def check_block_dirsync_untrusted(graph, target_config):
 def check_pim_require_approver(graph, target_config):
     """AZURE-PIM-APPROVER — Require approver for high-privilege role activation"""
     try:
-        policies = graph.get_all_pages("/policies/roleManagementPolicies?$filter=scopeType eq 'Directory'")
+        policies = graph.get_all_pages("/policies/roleManagementPolicies?$filter=scopeId eq '/' and scopeType eq 'DirectoryRole'&$expand=rules")
         no_approver = []
         high_priv_roles = {"Global Administrator","Privileged Role Administrator","Security Administrator"}
         for policy in policies:
@@ -3914,7 +4238,7 @@ def check_pim_require_approver(graph, target_config):
         }
     except Exception as e:
         _err = str(e)
-        _status = "failed" if ("403" in _err or "Forbidden" in _err) else "error"
+        _status = "error"
         _rem = ("Grant the required Microsoft Graph API permission and click 'Grant admin consent' in the Azure Portal." if _status == "failed" else "Check the worker logs for details.")
         return {
             "check_id": "AZURE-PIM-APPROVER", "severity": "High",
@@ -3951,7 +4275,7 @@ def check_remove_stale_dirsync_accounts(graph, target_config):
         }
     except Exception as e:
         _err = str(e)
-        _status = "failed" if ("403" in _err or "Forbidden" in _err) else "error"
+        _status = "error"
         _rem = ("Grant the required Microsoft Graph API permission and click 'Grant admin consent' in the Azure Portal." if _status == "failed" else "Check the worker logs for details.")
         return {
             "check_id": "AZURE-IDENTITY-DIRSYNC", "severity": "High",
@@ -3983,7 +4307,7 @@ def check_block_security_reg_on_risk(graph, target_config):
         }
     except Exception as e:
         _err = str(e)
-        _status = "failed" if ("403" in _err or "Forbidden" in _err) else "error"
+        _status = "error"
         _rem = ("Grant the required Microsoft Graph API permission and click 'Grant admin consent' in the Azure Portal." if _status == "failed" else "Check the worker logs for details.")
         return {
             "check_id": "AZURE-CA-SECREG", "severity": "High",
@@ -4015,7 +4339,7 @@ def check_block_admin_portals_on_risk(graph, target_config):
         }
     except Exception as e:
         _err = str(e)
-        _status = "failed" if ("403" in _err or "Forbidden" in _err) else "error"
+        _status = "error"
         _rem = ("Grant the required Microsoft Graph API permission and click 'Grant admin consent' in the Azure Portal." if _status == "failed" else "Check the worker logs for details.")
         return {
             "check_id": "AZURE-CA-ADMINRISK", "severity": "High",
@@ -4029,7 +4353,7 @@ def check_block_admin_portals_on_risk(graph, target_config):
 def check_pim_mfa_on_activation(graph, target_config):
     """AZURE-PIM-MFA — PIM requires MFA on role activation"""
     try:
-        policies = graph.get_all_pages("/policies/roleManagementPolicies?$filter=scopeType eq 'Directory'")
+        policies = graph.get_all_pages("/policies/roleManagementPolicies?$filter=scopeId eq '/' and scopeType eq 'DirectoryRole'&$expand=rules")
         no_mfa = []
         for policy in policies:
             rules = policy.get("rules",[])
@@ -4049,7 +4373,7 @@ def check_pim_mfa_on_activation(graph, target_config):
         }
     except Exception as e:
         _err = str(e)
-        _status = "failed" if ("403" in _err or "Forbidden" in _err) else "error"
+        _status = "error"
         _rem = ("Grant the required Microsoft Graph API permission and click 'Grant admin consent' in the Azure Portal." if _status == "failed" else "Check the worker logs for details.")
         return {
             "check_id": "AZURE-PIM-MFA", "severity": "High",
@@ -4081,7 +4405,7 @@ def check_ca_persistent_session_guest(graph, target_config):
         }
     except Exception as e:
         _err = str(e)
-        _status = "failed" if ("403" in _err or "Forbidden" in _err) else "error"
+        _status = "error"
         _rem = ("Grant the required Microsoft Graph API permission and click 'Grant admin consent' in the Azure Portal." if _status == "failed" else "Check the worker logs for details.")
         return {
             "check_id": "AZURE-CA-GUESTSESSION", "severity": "Medium",
@@ -4113,7 +4437,7 @@ def check_ca_unmanaged_device_session(graph, target_config):
         }
     except Exception as e:
         _err = str(e)
-        _status = "failed" if ("403" in _err or "Forbidden" in _err) else "error"
+        _status = "error"
         _rem = ("Grant the required Microsoft Graph API permission and click 'Grant admin consent' in the Azure Portal." if _status == "failed" else "Check the worker logs for details.")
         return {
             "check_id": "AZURE-CA-UNMGDSESSION", "severity": "Medium",
@@ -4149,7 +4473,7 @@ def check_ca_exclusion_groups(graph, target_config):
         }
     except Exception as e:
         _err = str(e)
-        _status = "failed" if ("403" in _err or "Forbidden" in _err) else "error"
+        _status = "error"
         _rem = ("Grant the required Microsoft Graph API permission and click 'Grant admin consent' in the Azure Portal." if _status == "failed" else "Check the worker logs for details.")
         return {
             "check_id": "AZURE-CA-EXCLUSIONS", "severity": "Medium",
@@ -4168,7 +4492,7 @@ def check_remove_admin_mailboxes(graph, target_config):
         admins_with_mail = []
         for role in roles:
             if role.get("displayName") not in priv_names: continue
-            for m in graph.get_all_pages(f"/directoryRoles/{role['id']}/members"):
+            for m in graph.get_all_pages(f"/directoryRoles/{role['id']}/members?$select={ROLE_MEMBER_SELECT}"):
                 try:
                     u = graph.get(f"/users/{m['id']}?$select=displayName,userPrincipalName,mail,proxyAddresses")
                     if u.get("mail") and not u.get("userPrincipalName","").endswith(".onmicrosoft.com"):
@@ -4179,8 +4503,8 @@ def check_remove_admin_mailboxes(graph, target_config):
                             "mail": u.get("mail"),
                             "role": role.get("displayName")
                         })
-                except Exception:
-                    pass
+                except Exception as _e:
+                    _lookup_failed(_e)
         return {
             "check_id":"AZURE-PRIV-MAILBOX","severity":"High",
             "status":"passed" if not admins_with_mail else "failed",
@@ -4193,7 +4517,7 @@ def check_remove_admin_mailboxes(graph, target_config):
         }
     except Exception as e:
         _err = str(e)
-        _status = "failed" if ("403" in _err or "Forbidden" in _err) else "error"
+        _status = "error"
         _rem = ("Grant the required Microsoft Graph API permission and click 'Grant admin consent' in the Azure Portal." if _status == "failed" else "Check the worker logs for details.")
         return {
             "check_id": "AZURE-PRIV-MAILBOX", "severity": "High",
@@ -4236,7 +4560,7 @@ def check_block_msol_powershell(graph, target_config):
         }
     except Exception as e:
         _err = str(e)
-        _status = "failed" if ("403" in _err or "Forbidden" in _err) else "error"
+        _status = "error"
         _rem = ("Grant the required Microsoft Graph API permission and click 'Grant admin consent' in the Azure Portal." if _status == "failed" else "Check the worker logs for details.")
         return {
             "check_id": "AZURE-CA-MSOL", "severity": "Medium",
@@ -4278,7 +4602,7 @@ def check_stale_cloud_only_users(graph, target_config):
         }
     except Exception as e:
         _err = str(e)
-        _status = "failed" if ("403" in _err or "Forbidden" in _err) else "error"
+        _status = "error"
         _rem = ("Grant the required Microsoft Graph API permission and click 'Grant admin consent' in the Azure Portal." if _status == "failed" else "Check the worker logs for details.")
         return {
             "check_id": "AZURE-IDENTITY-STALE", "severity": "Medium",
@@ -4312,7 +4636,7 @@ def check_app_http_redirect_uris(graph, target_config):
         }
     except Exception as e:
         _err = str(e)
-        _status = "failed" if ("403" in _err or "Forbidden" in _err) else "error"
+        _status = "error"
         _rem = ("Grant the required Microsoft Graph API permission and click 'Grant admin consent' in the Azure Portal." if _status == "failed" else "Check the worker logs for details.")
         return {
             "check_id": "AZURE-APP-HTTP", "severity": "Medium",
@@ -4326,7 +4650,7 @@ def check_app_http_redirect_uris(graph, target_config):
 def check_pim_max_activation_duration(graph, target_config):
     """AZURE-PIM-DURATION — PIM maximum activation duration per best practice"""
     try:
-        policies = graph.get_all_pages("/policies/roleManagementPolicies?$filter=scopeType eq 'Directory'")
+        policies = graph.get_all_pages("/policies/roleManagementPolicies?$filter=scopeId eq '/' and scopeType eq 'DirectoryRole'&$expand=rules")
         long_duration = []
         for policy in policies:
             role_name = policy.get("displayName","")
@@ -4351,7 +4675,7 @@ def check_pim_max_activation_duration(graph, target_config):
         }
     except Exception as e:
         _err = str(e)
-        _status = "failed" if ("403" in _err or "Forbidden" in _err) else "error"
+        _status = "error"
         _rem = ("Grant the required Microsoft Graph API permission and click 'Grant admin consent' in the Azure Portal." if _status == "failed" else "Check the worker logs for details.")
         return {
             "check_id": "AZURE-PIM-DURATION", "severity": "Low",
@@ -4370,7 +4694,7 @@ def check_remove_personal_email_from_admins(graph, target_config):
         personal_email_admins = []
         for role in roles:
             if role.get("displayName") not in priv_names: continue
-            for m in graph.get_all_pages(f"/directoryRoles/{role['id']}/members"):
+            for m in graph.get_all_pages(f"/directoryRoles/{role['id']}/members?$select={ROLE_MEMBER_SELECT}"):
                 try:
                     u = graph.get(f"/users/{m['id']}?$select=displayName,userPrincipalName,otherMails")
                     other_mails = u.get("otherMails",[])
@@ -4378,8 +4702,8 @@ def check_remove_personal_email_from_admins(graph, target_config):
                     personal = [e for e in other_mails if e.split("@")[-1] != upn_domain and e.split("@")[-1] not in ["microsoft.com","outlook.com"]]
                     if personal:
                         personal_email_admins.append({"user":u.get("displayName"),"upn":u.get("userPrincipalName"),"personal_emails":personal})
-                except Exception:
-                    pass
+                except Exception as _e:
+                    _lookup_failed(_e)
         return {
             "check_id":"AZURE-PRIV-PERSONALEMAIL","severity":"High",
             "status":"passed" if not personal_email_admins else "failed",
@@ -4392,7 +4716,7 @@ def check_remove_personal_email_from_admins(graph, target_config):
         }
     except Exception as e:
         _err = str(e)
-        _status = "failed" if ("403" in _err or "Forbidden" in _err) else "error"
+        _status = "error"
         _rem = ("Grant the required Microsoft Graph API permission and click 'Grant admin consent' in the Azure Portal." if _status == "failed" else "Check the worker logs for details.")
         return {
             "check_id": "AZURE-PRIV-PERSONALEMAIL", "severity": "High",
@@ -4409,7 +4733,7 @@ def check_service_principals_not_admins(graph, target_config):
         roles = graph.get_all_pages("/directoryRoles")
         sp_in_roles = []
         for role in roles:
-            members = graph.get_all_pages(f"/directoryRoles/{role['id']}/members")
+            members = graph.get_all_pages(f"/directoryRoles/{role['id']}/members?$select={ROLE_MEMBER_SELECT}")
             for m in members:
                 if m.get("@odata.type") == "#microsoft.graph.servicePrincipal":
                     sp_in_roles.append({"sp":m.get("displayName"),"role":role.get("displayName")})
@@ -4425,7 +4749,7 @@ def check_service_principals_not_admins(graph, target_config):
         }
     except Exception as e:
         _err = str(e)
-        _status = "failed" if ("403" in _err or "Forbidden" in _err) else "error"
+        _status = "error"
         _rem = ("Grant the required Microsoft Graph API permission and click 'Grant admin consent' in the Azure Portal." if _status == "failed" else "Check the worker logs for details.")
         return {
             "check_id": "AZURE-PRIV-SP", "severity": "High",
@@ -4469,7 +4793,7 @@ def check_bg_password_rotation(graph, target_config):
         }
     except Exception as e:
         _err = str(e)
-        _status = "failed" if ("403" in _err or "Forbidden" in _err) else "error"
+        _status = "error"
         _rem = ("Grant the required Microsoft Graph API permission and click 'Grant admin consent' in the Azure Portal." if _status == "failed" else "Check the worker logs for details.")
         return {
             "check_id": "AZURE-BG-ROTATION", "severity": "Medium",
@@ -4507,8 +4831,8 @@ def check_all_users_group_apps(graph, target_config):
                         "app":assignment.get("resourceDisplayName"),
                         "sp_id":assignment.get("resourceId")
                     })
-            except Exception:
-                pass
+            except Exception as _e:
+                _lookup_failed(_e)
 
         return {
             "check_id":"AZURE-APP-ALLUSERS","severity":"Medium",
@@ -4522,7 +4846,7 @@ def check_all_users_group_apps(graph, target_config):
         }
     except Exception as e:
         _err = str(e)
-        _status = "failed" if ("403" in _err or "Forbidden" in _err) else "error"
+        _status = "error"
         _rem = ("Grant the required Microsoft Graph API permission and click 'Grant admin consent' in the Azure Portal." if _status == "failed" else "Check the worker logs for details.")
         return {
             "check_id": "AZURE-APP-ALLUSERS", "severity": "Medium",
@@ -4536,7 +4860,7 @@ def check_all_users_group_apps(graph, target_config):
 def check_pim_two_approvers(graph, target_config):
     """AZURE-PIM-2APPROVERS — At least 2 approvers for high-privilege PIM activation"""
     try:
-        policies = graph.get_all_pages("/policies/roleManagementPolicies?$filter=scopeType eq 'Directory'")
+        policies = graph.get_all_pages("/policies/roleManagementPolicies?$filter=scopeId eq '/' and scopeType eq 'DirectoryRole'&$expand=rules")
         single_approver = []
         high_priv = {"Global Administrator","Privileged Role Administrator"}
         for policy in policies:
@@ -4561,7 +4885,7 @@ def check_pim_two_approvers(graph, target_config):
         }
     except Exception as e:
         _err = str(e)
-        _status = "failed" if ("403" in _err or "Forbidden" in _err) else "error"
+        _status = "error"
         _rem = ("Grant the required Microsoft Graph API permission and click 'Grant admin consent' in the Azure Portal." if _status == "failed" else "Check the worker logs for details.")
         return {
             "check_id": "AZURE-PIM-2APPROVERS", "severity": "Low",
@@ -4593,7 +4917,7 @@ def check_workload_identity_risk(graph, target_config):
         }
     except Exception as e:
         _err = str(e)
-        _status = "failed" if ("403" in _err or "Forbidden" in _err) else "error"
+        _status = "error"
         _rem = ("Grant the required Microsoft Graph API permission and click 'Grant admin consent' in the Azure Portal." if _status == "failed" else "Check the worker logs for details.")
         return {
             "check_id": "AZURE-APP-WORKLOADRISK", "severity": "High",
@@ -4629,7 +4953,7 @@ def check_stale_risky_users_dismissed(graph, target_config):
         }
     except Exception as e:
         _err = str(e)
-        _status = "failed" if ("403" in _err or "Forbidden" in _err) else "error"
+        _status = "error"
         _rem = ("Grant the required Microsoft Graph API permission and click 'Grant admin consent' in the Azure Portal." if _status == "failed" else "Check the worker logs for details.")
         return {
             "check_id": "AZURE-RISK-STALE", "severity": "Low",
@@ -4666,7 +4990,7 @@ def check_users_lockout_count(graph, target_config):
         }
     except Exception as e:
         _err = str(e)
-        _status = "failed" if ("403" in _err or "Forbidden" in _err) else "error"
+        _status = "error"
         _rem = ("Grant the required Microsoft Graph API permission and click 'Grant admin consent' in the Azure Portal." if _status == "failed" else "Check the worker logs for details.")
         return {
             "check_id": "AZURE-MONITORING-LOCKOUT", "severity": "Medium",
@@ -4689,8 +5013,8 @@ def check_delete_empty_groups(graph, target_config):
                 # count_resp may return integer directly
                 if isinstance(count_resp, int) and count_resp == 0:
                     empty_groups.append({"group":g.get("displayName"),"id":g.get("id")})
-            except Exception:
-                pass
+            except Exception as _e:
+                _lookup_failed(_e)
         return {
             "check_id":"AZURE-GROUP-EMPTY","severity":"Low",
             "status":"passed" if not empty_groups else "failed",
@@ -4703,7 +5027,7 @@ def check_delete_empty_groups(graph, target_config):
         }
     except Exception as e:
         _err = str(e)
-        _status = "failed" if ("403" in _err or "Forbidden" in _err) else "error"
+        _status = "error"
         _rem = ("Grant the required Microsoft Graph API permission and click 'Grant admin consent' in the Azure Portal." if _status == "failed" else "Check the worker logs for details.")
         return {
             "check_id": "AZURE-GROUP-EMPTY", "severity": "Low",
@@ -4740,7 +5064,7 @@ def check_block_ca_without_exclusion(graph, target_config):
         }
     except Exception as e:
         _err = str(e)
-        _status = "failed" if ("403" in _err or "Forbidden" in _err) else "error"
+        _status = "error"
         _rem = ("Grant the required Microsoft Graph API permission and click 'Grant admin consent' in the Azure Portal." if _status == "failed" else "Check the worker logs for details.")
         return {
             "check_id": "AZURE-CA-BLOCKEXCL", "severity": "High",

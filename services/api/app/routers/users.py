@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 from typing import Annotated, Literal, Optional
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
-from app.auth.router import AUTH_ENABLED, require_admin, create_token, constant_time_equals
+from app.auth.router import AUTH_ENABLED, ROLE_SOURCE_ENTRA, require_admin, create_token, constant_time_equals
 from app.auth.models import LoginRequest
 from app.core.audit import audit
 
@@ -147,6 +147,7 @@ async def list_users(user=Depends(require_admin)):
             "role": u.get("role", "viewer"),
             "active": u.get("active", True),
             "builtin": u.get("builtin", False),
+            "role_source": u.get("role_source", "builtin" if u.get("builtin") else "store"),
             "created_at": u.get("created_at"),
         }
         for key, u in users.items()
@@ -196,6 +197,10 @@ async def update_user(username: str, req: UserUpdate, user=Depends(require_admin
         u["password_hash"] = hash_password(req.password)
         changed.append("password")
     if req.role is not None:
+        if u.get("role_source") == ROLE_SOURCE_ENTRA and req.role != u.get("role"):
+            # It would be overwritten at the next sign-in anyway.
+            raise HTTPException(400, "This account's role comes from its Entra app role assignment. "
+                                     "Change the assignment under Enterprise applications in Entra ID.")
         u["role"] = req.role
         changed.append(f"role={req.role}")
     if req.active is not None:

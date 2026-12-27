@@ -205,7 +205,7 @@ const titleOf = (id) => REM[id]?.title || CHECK_TITLES[id] || id;
 
 // Shown in the sidebar, login page and footer. Keep in step with APP_VERSION
 // in services/api/app/auth/tracker.py and the Docker image tag.
-const APP_VERSION = "2.5.1";
+const APP_VERSION = "2.6.0";
 
 // The API answers validation failures (422) with a list of {loc, msg}
 // objects rather than a string; shown raw that rendered as "[object Object]".
@@ -348,7 +348,16 @@ async function authFetch(url, opts={}) {
 function LoginPage({ onLogin, config }) {
   const [user, setUser] = React.useState("");
   const [pass, setPass] = React.useState("");
-  const [err, setErr]   = React.useState("");
+  // The API redirects a refused Microsoft sign-in to /login?error=<code>.
+  const [err, setErr]   = React.useState(() => {
+    const code = new URLSearchParams(window.location.search).get("error");
+    if (!code) return "";
+    return ({
+      no_app_role: "Your account has no EntraGuard app role. Ask an administrator to assign EntraGuard.Admin or EntraGuard.Viewer to you under Enterprise applications.",
+      account_disabled: "This account is disabled in EntraGuard.",
+      invalid_state: "The sign-in request expired or was tampered with. Try again.",
+    } as Record<string,string>)[code] || "Microsoft sign-in failed. Try again or contact your administrator.";
+  });
   const [loading, setLoading] = React.useState(false);
   const [tab, setTab] = React.useState(config.msal_enabled ? "msal" : "local");
   const [focusField, setFocusField] = React.useState(null);
@@ -426,6 +435,8 @@ function LoginPage({ onLogin, config }) {
                 </svg>
                 Sign in with Microsoft
               </button>
+              {err && tab === "msal" && <div style={{...TYPE.bodySm,color:SC.Critical,padding:"10px 14px",marginTop:10,
+                background:SC_CONTAINER.Critical,borderRadius:MD.radiusMd}}>{err}</div>}
               <div style={{marginTop:10,padding:"10px 14px",background:SC_CONTAINER.Medium,
                 borderRadius:MD.radiusMd,...TYPE.bodySm,color:SC.Medium,lineHeight:1.6}}>
                 Requires HTTPS. Add <code style={{fontFamily:"'Roboto Mono',ui-monospace,monospace",fontSize:10.5}}>
@@ -623,7 +634,11 @@ function Dashboard({findings, runs, impact}) {
   const fail=findings.filter(f=>f.status==="failed");
   const pass=findings.filter(f=>f.status==="passed");
   const err=findings.filter(f=>f.status==="error");
-  const score=findings.length?Math.round(pass.length/findings.length*100):null;
+  // Over checks that actually ran: a check that could not inspect the tenant
+  // (missing licence or permission) neither helps nor hurts the score.
+  const notChecked=findings.filter(f=>f.status==="error"||f.status==="not_applicable");
+  const verified=pass.length+fail.length;
+  const score=verified?Math.round(pass.length/verified*100):null;
   const bySev={Critical:0,High:0,Medium:0,Low:0};
   fail.forEach(f=>{if(bySev[f.severity]!==undefined)bySev[f.severity]++;});
   const byDomain={};
@@ -646,7 +661,8 @@ function Dashboard({findings, runs, impact}) {
   const linePath=pts.map((p,i)=>i===0?`M${p[0]},${p[1]}`:`L${p[0]},${p[1]}`).join(" ");
   const areaPath=pts.length>0?`${linePath} L${pts[pts.length-1][0]},${H-PAD} L${pts[0][0]},${H-PAD} Z`:"";
 
-  const passVals=trendData.map(r=>r.checks_total>0?Math.round((r.checks_passed||0)/r.checks_total*100):0);
+  // Same basis as the posture ring: checks that actually ran (passed + failed).
+  const passVals=trendData.map(r=>{const ran=(r.checks_passed||0)+(r.checks_failed||0);return ran>0?Math.round((r.checks_passed||0)/ran*100):0;});
   const maxP=100;
   const passPts=passVals.map((v,i)=>{
     const x=PAD+(i/(Math.max(passVals.length-1,1)))*(W-PAD*2);
@@ -754,11 +770,11 @@ function Dashboard({findings, runs, impact}) {
         <div style={{display:"grid",gridTemplateColumns:"repeat(6,1fr)",gap:10}} className="eg-kpi-grid">
           {[
             {l:"Checks",v:findings.length,c:MD.onSurfaceVar},
-            {l:"Failing",v:fail.length,c:fail.length>0?SC.Critical:SC.Low,s:`${findings.length?Math.round(fail.length/findings.length*100):0}%`},
+            {l:"Failing",v:fail.length,c:fail.length>0?SC.Critical:SC.Low,s:`${verified?Math.round(fail.length/verified*100):0}%`},
             {l:"Critical",v:bySev.Critical,c:bySev.Critical>0?SC.Critical:MD.outlineVar},
             {l:"High",v:bySev.High,c:bySev.High>0?SC.High:MD.outlineVar},
             {l:"Passing",v:pass.length,c:SC.Low},
-            {l:"Errors",v:err.length,c:err.length>0?SC.High:MD.outlineVar,s:"fix perms"},
+            {l:"Not checked",v:notChecked.length,c:err.length>0?SC.High:MD.outlineVar,s:err.length?`${err.length} error${err.length>1?"s":""}`:"needs licence"},
           ].map(k=>(
             <div key={k.l} style={{background:MD.surfaceCont,borderRadius:MD.radiusMd,padding:"14px 14px",boxShadow:elevation(1)}}>
               <div style={{...TYPE.labelSm,color:MD.outline,marginBottom:6}}>{k.l}</div>
@@ -996,8 +1012,8 @@ function Findings({findings}) {
   const pages=Math.ceil(list.length/PAGE);
   const shown=list.slice((page-1)*PAGE,page*PAGE);
 
-  const STATUS_COLOR = { passed: SC.Low, failed: SC.Critical, error: SC.High };
-  const STATUS_CONTAINER = { passed: SC_CONTAINER.Low, failed: SC_CONTAINER.Critical, error: SC_CONTAINER.High };
+  const STATUS_COLOR = { passed: SC.Low, failed: SC.Critical, error: SC.High, not_applicable: MD.outline };
+  const STATUS_CONTAINER = { passed: SC_CONTAINER.Low, failed: SC_CONTAINER.Critical, error: SC_CONTAINER.High, not_applicable: MD.surfaceHigh };
 
   const csv=()=>{
     const h=["Check ID","Title","Severity","Score","Status","Risk","Steps","Effort"];
@@ -1030,7 +1046,7 @@ function Findings({findings}) {
         <select value={st} onChange={e=>{setSt(e.target.value);setPage(1);}}
           style={{padding:"8px 12px",background:MD.surfaceHigh,border:`1px solid ${MD.outlineVar}`,
             color:MD.onSurfaceVar,borderRadius:MD.radiusMd,...TYPE.labelLg,fontFamily:"inherit"}}>
-          {["failed","All","passed","error"].map(s=><option key={s}>{s}</option>)}
+          {["failed","All","passed","error","not_applicable"].map(s=><option key={s}>{s}</option>)}
         </select>
         <div style={{flex:1}}/>
         <span style={{...TYPE.labelMd,color:MD.outline}}>{shown.length}/{list.length}</span>
@@ -1664,6 +1680,8 @@ function Users({authUser}) {
                   <span style={{...TYPE.labelMd,color:MD.outline}}>{u.username}</span>
                   <Badge label={u.role} color={ROLE_COLOR[u.role]} container={ROLE_CONTAINER[u.role]} small/>
                   {u.builtin&&<span style={{...TYPE.labelMd,color:MD.outlineVar}}>Built-in</span>}
+                  {u.role_source==="entra_app_role"&&<span title="Role comes from the Entra app role assignment and is changed in Entra ID, not here"
+                    style={{...TYPE.labelMd,color:MD.outlineVar}}>Role from Entra</span>}
                   {!u.active&&<span style={{...TYPE.labelMd,color:SC.Critical}}>Disabled</span>}
                 </div>
               </div>

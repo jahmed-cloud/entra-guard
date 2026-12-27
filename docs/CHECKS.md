@@ -47,7 +47,7 @@ EntraGuard runs **122 checks** against a Microsoft Entra ID tenant: 11 Critical,
 | `AZURE-CA-GUESTSESSION` | Medium | Configure session timeout for guests |
 | `AZURE-CA-MSOL` | Medium | Block access to MSOL/legacy PowerShell endpoints |
 | `AZURE-CA-UNMGDSESSION` | Medium | Require non-persistent session for unmanaged devices |
-| `AZURE-CA-016` | Low | Token lifetime policies configured |
+| `AZURE-CA-016` | Low | No token lifetime policy extends access tokens |
 | `AZURE-RISK-STALE` | Low | Dismiss stale risky user status |
 
 ## Privileged Identity
@@ -74,7 +74,7 @@ EntraGuard runs **122 checks** against a Microsoft Entra ID tenant: 11 Critical,
 | `AZURE-PRIV-005` | Medium | Total privileged role assignments are minimised |
 | `AZURE-PIM-2APPROVERS` | Low | At least 2 approvers for high-privilege PIM activation |
 | `AZURE-PIM-DURATION` | Low | PIM maximum activation duration per best practice |
-| `AZURE-PRIV-006` | Low | All directory role assignments are documented |
+| `AZURE-PRIV-006` | Low | No orphaned directory role assignments |
 
 ## Identity
 
@@ -98,9 +98,9 @@ EntraGuard runs **122 checks** against a Microsoft Entra ID tenant: 11 Critical,
 | `AZURE-IDENTITY-STALE` | Medium | Disable or remove stale cloud-only users |
 | `AZURE-CBA-001` | Low | Certificate-based auth trust anchors are scoped and reviewed |
 | `AZURE-IDENTITY-004` | Low | Custom banned password list configured |
-| `AZURE-IDENTITY-007` | Low | Users without any role assigned (audit) |
+| `AZURE-IDENTITY-007` | Low | Enabled member accounts have a licence |
 | `AZURE-IDENTITY-010` | Low | Terms of use configured |
-| `AZURE-IDENTITY-014` | Low | External authentication policies reviewed |
+| `AZURE-IDENTITY-014` | Low | B2B direct connect not open to all external users |
 
 ## Applications
 

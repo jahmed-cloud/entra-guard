@@ -9,7 +9,8 @@
       1. Connect to Microsoft Graph (interactive browser login)
       2. Create the EntraGuard-CSPM App Registration
       3. Create a Service Principal for the app
-      4. Add all 13 required Graph API application permissions
+      4. Add all 16 required Graph API application permissions
+         and the EntraGuard.Admin / EntraGuard.Viewer app roles for Microsoft sign-in
       5. Grant admin consent for all permissions
       6. Create a client secret (12-month expiry)
       7. Output the .env values ready to paste into your EntraGuard .env file
@@ -147,6 +148,11 @@ $requiredPermissions = @(
     "Application.Read.All",
     "Group.Read.All",
     "RoleManagement.Read.Directory",
+    # v2.6.0: checks AZURE-IDENTITY-010 (terms of use), AZURE-GOVERNANCE-002
+    # (access packages) and AZURE-APP-WORKLOADRISK got 403 without these.
+    "Agreement.Read.All",
+    "EntitlementManagement.Read.All",
+    "IdentityRiskyServicePrincipal.Read.All",
     "Reports.Read.All"
 )
 
@@ -206,6 +212,37 @@ if ($null -eq $app) {
 }
 
 $clientId = $app.AppId
+
+# ─── Step 4b: App roles for Microsoft sign-in ────────────────────────────────
+# Users signing in with Microsoft get their EntraGuard role from these app
+# roles (assign them under Enterprise applications → $AppName → Users and
+# groups). Anyone without one signs in as a viewer, or is refused when
+# MSAL_REQUIRE_APP_ROLE=true. The ids are fixed so re-runs never duplicate them.
+Write-Step "Ensuring EntraGuard.Admin / EntraGuard.Viewer app roles exist..."
+$wantedRoles = @(
+    @{ id = "5b0f4a3e-7c1d-4e8a-9f2b-1a6d3c8e0a01"; value = "EntraGuard.Admin"; displayName = "EntraGuard Admin"
+       description = "Can run scans, manage targets and manage EntraGuard users." },
+    @{ id = "5b0f4a3e-7c1d-4e8a-9f2b-1a6d3c8e0a02"; value = "EntraGuard.Viewer"; displayName = "EntraGuard Viewer"
+       description = "Can view scan results in EntraGuard." }
+)
+$current = @((Get-MgApplication -ApplicationId $app.Id -Property appRoles).AppRoles)
+$roles = @($current | ForEach-Object {
+    @{ id = $_.Id; value = $_.Value; displayName = $_.DisplayName; description = $_.Description
+       allowedMemberTypes = @($_.AllowedMemberTypes); isEnabled = $_.IsEnabled }
+})
+$added = 0
+foreach ($w in $wantedRoles) {
+    if (-not ($current | Where-Object { $_.Value -eq $w.value })) {
+        $roles += $w + @{ allowedMemberTypes = @("User"); isEnabled = $true }
+        $added++
+    }
+}
+if ($added -gt 0) {
+    Update-MgApplication -ApplicationId $app.Id -AppRoles $roles
+    Write-OK "Added $added app role(s)"
+} else {
+    Write-OK "App roles already present"
+}
 
 # ─── Step 5: Create or find the Service Principal ────────────────────────────
 Write-Step "Ensuring Service Principal exists..."
@@ -295,7 +332,9 @@ $portalUrl = "https://portal.azure.com/#view/Microsoft_AAD_RegisteredApps/Applic
 Write-Host "─────────────────────────────────────────────────────────────────" -ForegroundColor DarkGray
 Write-Host " Verify permissions in Azure Portal:" -ForegroundColor DarkGray
 Write-Host " $portalUrl" -ForegroundColor DarkGray
-Write-Host " (API permissions → should show all 13 permissions as 'Granted')" -ForegroundColor DarkGray
+Write-Host " (API permissions → should show all 16 permissions as 'Granted')" -ForegroundColor DarkGray
+Write-Host " Microsoft sign-in: assign EntraGuard.Admin / EntraGuard.Viewer under" -ForegroundColor DarkGray
+Write-Host " Enterprise applications → $AppName → Users and groups." -ForegroundColor DarkGray
 Write-Host "─────────────────────────────────────────────────────────────────" -ForegroundColor DarkGray
 Write-Host ""
 

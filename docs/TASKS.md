@@ -8,8 +8,10 @@ The single list of what's next. Move an item to **Done** with its release when i
 2. **Alembic migrations** in place of `Base.metadata.create_all`. Every schema change currently needs a hand-written `ALTER TABLE` in UPGRADE-NOTES.
 3. **Move users into Postgres** (after 2). Removes the JSON file, gives proper uniqueness and an `updated_at`, and lets API replicas share users.
 4. **Server-side exceptions and "fixed" markers.** They live in each browser's `localStorage`, so two admins see different exception lists and nothing is audited.
-5. **Report permission errors as their own status.** Checks return `failed` for a Graph 403. The impact model already treats these as unverified; the engine, counts and UI should too (`status: "unverified"` or reuse `error`).
-6. **Add a `LICENSE` file.** The README says MIT but the file is missing.
+5. **Scan a P1 and a P2 tenant.** The only real tenant scanned so far is free, so the 53 licence-gated checks (Conditional Access, PIM, Identity Protection, sign-in logs) have never run against real data. Expect bugs like the ones v2.6.0 fixed.
+6. **Compare a real scan against Maester or CISA ScubaGear** on the same tenant and reconcile differences, to find checks that are wrong rather than merely different.
+7. **Test Microsoft sign-in end to end** against a real app registration with `EntraGuard.Admin` / `EntraGuard.Viewer` assigned (needs an HTTPS `APP_BASE_URL`, or the localhost redirect URI). Unit tests cover the mapping with a fake token endpoint only.
+8. **Add a `LICENSE` file.** The README says MIT but the file is missing.
 
 ## Backlog
 
@@ -29,6 +31,14 @@ The single list of what's next. Move an item to **Done** with its release when i
 - Only 20 checks have a full hand-written remediation guide in the UI (`REM` in `App.tsx`); the other 102 fall back to the engine's one-paragraph remediation text. Write guides for the Critical and High ones first.
 
 ## Done
+
+### v2.6.0
+- Microsoft sign-in maps Entra app roles (`EntraGuard.Admin` / `EntraGuard.Viewer`) to admin/viewer; `MSAL_REQUIRE_APP_ROLE`; setup script creates the roles
+- Graph 403s are `error`, not `failed`; licence-gated checks are `not_applicable` on tenants without P1/P2
+- False passes fixed: swallowed per-item errors, role assignments query, role member properties, PIM-001, PIM-004
+- False failures fixed: security defaults counted by MFA-002/CA-002/CA-LEGACY; number matching; Microsoft first-party apps; guest admins' MFA
+- 3 more read-only Graph permissions in the setup script (terms of use, access packages, risky service principals)
+- Checks that passed unconditionally now test something (IDENTITY-003, IDENTITY-004, IDENTITY-014, PRIV-006); CA-016, IDENTITY-007 and IDENTITY-011 test the right thing; a test fails if any check passes while every Graph call is refused
 
 ### v2.5.1
 - Titles for all 122 checks in the dashboard (generated from the engine); generated `docs/CHECKS.md`
