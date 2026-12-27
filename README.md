@@ -331,7 +331,10 @@ The scheduler must be built from `Dockerfile.scheduler` (Celery beat). Images up
 | `LOCAL_ADMIN_USERNAME` | — | Username for the built-in local admin account |
 | `LOCAL_ADMIN_PASSWORD` | — | Password for the built-in local admin account |
 | `SECRET_KEY` | — | JWT signing key. With `AUTH_ENABLED=true` the API **refuses to start** unless this is ≥ 32 random characters (`openssl rand -hex 32`) |
-| `MSAL_ADMIN_USERS` | — | Comma-separated UPNs that get the admin role on Microsoft sign-in. Everyone else starts as a viewer |
+| `MSAL_ADMIN_USERS` | — | Comma-separated UPNs that get the admin role on Microsoft sign-in when they have no Entra app role. Everyone else starts as a viewer |
+| `MSAL_ADMIN_ROLE` | `EntraGuard.Admin` | Entra app role value that maps to admin |
+| `MSAL_VIEWER_ROLE` | `EntraGuard.Viewer` | Entra app role value that maps to viewer |
+| `MSAL_REQUIRE_APP_ROLE` | `false` | Refuse Microsoft sign-in for accounts with neither app role |
 | `PASSWORD_MIN_LENGTH` | `12` | Minimum length for passwords set on the Users page (never below 8) |
 | `LOGIN_RATE_LIMIT_ATTEMPTS` | `5` | Login attempts allowed per client IP per window (counted in Redis) |
 | `LOGIN_RATE_LIMIT_WINDOW_SECONDS` | `300` | Length of the login rate-limit window |
@@ -429,6 +432,9 @@ Go to **API permissions → Add a permission → Microsoft Graph → Application
 | `Group.Read.All` | Group memberships and settings |
 | `RoleManagement.Read.Directory` | Directory role assignments |
 | `Reports.Read.All` | MFA registration reports, usage data |
+| `Agreement.Read.All` | Terms of use (AZURE-IDENTITY-010) |
+| `EntitlementManagement.Read.All` | Access packages (AZURE-GOVERNANCE-002) |
+| `IdentityRiskyServicePrincipal.Read.All` | Risky workload identities (AZURE-APP-WORKLOADRISK) |
 
 Click **Grant admin consent for [your tenant]** after adding all permissions.
 
@@ -457,7 +463,7 @@ The script will:
 
 1. Connect to Microsoft Graph (browser login prompt)
 2. Create the `EntraGuard-CSPM` App Registration
-3. Add all 13 required Graph API application permissions
+3. Add all 16 required Graph API application permissions, and the `EntraGuard.Admin` / `EntraGuard.Viewer` app roles used by Microsoft sign-in
 4. Grant admin consent for all permissions
 5. Create a client secret valid for 12 months
 6. Output the `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, and `AZURE_CLIENT_SECRET` values ready to paste into your `.env`
@@ -510,7 +516,19 @@ To report a vulnerability, email [iam@jahmed.cloud](mailto:iam@jahmed.cloud) rat
 
 ### Microsoft SSO (Pending HTTPS)
 
-Users who sign in with Microsoft are **viewers by default**. List the UPNs that should be admins in `MSAL_ADMIN_USERS`, or promote them later from the Users page (they appear there as `msal:<upn>` after their first sign-in). The OAuth `state` parameter is verified on callback.
+Microsoft sign-in never makes anyone an admin by default. Roles come from **Entra app roles** on the EntraGuard app registration:
+
+| App role value | EntraGuard role |
+|---|---|
+| `EntraGuard.Admin` | admin |
+| `EntraGuard.Viewer` | viewer |
+| none | viewer, or sign-in refused when `MSAL_REQUIRE_APP_ROLE=true` |
+
+`Setup-EntraGuardSPN.ps1` creates both roles. Assign them to users or groups under **Enterprise applications → EntraGuard-CSPM → Users and groups** (group assignment needs Entra ID P1). The role is read from the ID token's `roles` claim at each sign-in, so a change in Entra applies at the user's next sign-in; removing the assignment drops the user to viewer (or locks them out with `MSAL_REQUIRE_APP_ROLE=true`). An app role always wins: the Users page can't change it and `MSAL_ADMIN_USERS` doesn't override it. The role values can be renamed with `MSAL_ADMIN_ROLE` / `MSAL_VIEWER_ROLE`.
+
+For users without an app role, `MSAL_ADMIN_USERS` (comma-separated UPNs) and the Users page still work as before (accounts appear there as `msal:<upn>` after their first sign-in). The OAuth `state` parameter is verified on callback, and the ID token's audience, tenant, expiry and user are checked.
+
+> **Older images:** builds before v2.4.0 (October 2026 and earlier, including `v2.3.1`) made **every** Microsoft sign-in an admin. If you ran one of those with Microsoft sign-in configured, upgrade and review the Users page.
 
 Microsoft Entra ID SSO is implemented in the codebase but requires an HTTPS redirect URI. Azure Portal rejects HTTP redirect URIs for any non-localhost origin. To enable SSO:
 

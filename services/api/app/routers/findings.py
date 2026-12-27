@@ -13,7 +13,7 @@ router = APIRouter()
 # Malformed IDs, unknown statuses and out-of-range paging are rejected with a
 # 422 by FastAPI before any query runs.
 StatusFilter = Optional[str]
-_STATUS_QUERY = Query(None, pattern=r"^(passed|failed|error)$")
+_STATUS_QUERY = Query(None, pattern=r"^(passed|failed|error|not_applicable)$")
 
 async def _resolve_run_id(db: AsyncSession, target_id, scan_run_id):
     """If no scan_run_id is given, use the latest completed run."""
