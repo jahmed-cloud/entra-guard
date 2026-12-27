@@ -6,6 +6,7 @@ import uuid
 import logging
 from datetime import datetime, timezone, timedelta
 from celery import Celery
+from celery.schedules import crontab
 from sqlalchemy import create_engine, text
 
 log = logging.getLogger(__name__)
@@ -15,12 +16,39 @@ REDIS_URL = os.getenv("REDIS_URL", os.getenv("CELERY_BROKER_URL", "redis://redis
 BROKER    = os.getenv("CELERY_BROKER_URL", REDIS_URL)
 BACKEND   = os.getenv("CELERY_RESULT_BACKEND", REDIS_URL.replace("/0", "/2"))
 
+DEFAULT_SCAN_CRON = "0 6 * * *"
+
+
+def scan_schedule(expression):
+    """crontab for SCAN_SCHEDULE_CRON (five fields, UTC). An invalid value
+    falls back to the default: a typo must not stop scheduled scans."""
+    fields = (expression or DEFAULT_SCAN_CRON).split()
+    try:
+        if len(fields) != 5:
+            raise ValueError("expected five fields")
+        minute, hour, day_of_month, month_of_year, day_of_week = fields
+        return crontab(minute=minute, hour=hour, day_of_month=day_of_month,
+                       month_of_year=month_of_year, day_of_week=day_of_week)
+    except Exception as e:
+        log.error("Invalid SCAN_SCHEDULE_CRON %r (%s); using %r", expression, e, DEFAULT_SCAN_CRON)
+        return scan_schedule(DEFAULT_SCAN_CRON)
+
+
+def worker_concurrency(value):
+    try:
+        return min(max(int(value), 1), 16)
+    except (TypeError, ValueError):
+        return 2
+
+
 celery_app = Celery("cspm", broker=BROKER, backend=BACKEND, include=["app.tasks"])
 celery_app.conf.update(
     task_serializer="json", accept_content=["json"], result_serializer="json",
     timezone="UTC", enable_utc=True, task_track_started=True,
     task_acks_late=True, worker_prefetch_multiplier=1,
-    beat_schedule={"daily-scan": {"task": "app.tasks.run_scheduled_scan", "schedule": 86400.0}},
+    beat_schedule={"daily-scan": {"task": "app.tasks.run_scheduled_scan", 
+                                  "schedule": scan_schedule(os.getenv("SCAN_SCHEDULE_CRON"))}},
+    worker_concurrency=worker_concurrency(os.getenv("CELERY_CONCURRENCY")),
 )
 app = celery_app  # alias so celery -A app.tasks works
 

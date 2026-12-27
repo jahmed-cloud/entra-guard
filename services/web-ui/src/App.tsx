@@ -250,6 +250,37 @@ function SponsorButton({full=false}) {
   );
 }
 
+// Same artwork as public/icon.svg (favicon) and docs/images/icon.svg (README).
+function LogoMark({size}) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke={MD.onPrimaryContainer} aria-hidden="true"
+      strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+      <path d="M12 2L2 7l10 5 10-5-10-5z"/><path d="M2 17l10 5 10-5"/><path d="M2 12l10 5 10-5"/>
+    </svg>
+  );
+}
+
+// Fair-use and project-status notice, on the dashboard home page and About.
+// Keep the wording in step with "Notice" in README.md.
+function Notice() {
+  return (
+    <div role="note" style={{background:MD.surfaceCont,boxShadow:elevation(1),borderRadius:MD.radiusMd,
+      padding:"16px 18px",display:"flex",gap:14,alignItems:"flex-start"}}>
+      <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke={MD.primary} strokeWidth="2"
+        strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" style={{flexShrink:0,marginTop:1}}>
+        <circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/>
+      </svg>
+      <div style={{...TYPE.bodyMd,color:MD.onSurfaceVar,lineHeight:1.6}}>
+        EntraGuard is an independent project, not affiliated with or endorsed by Microsoft. The names
+        Microsoft, Entra and Azure belong to Microsoft and are used under fair use, only to describe what
+        this tool works with. The project is not under active development, so updates and replies may be
+        slow. For anything you need, contact{" "}
+        <a href={`mailto:${AUTHOR.email}`} style={{color:MD.primary,textDecoration:"none"}}>{AUTHOR.email}</a>.
+      </div>
+    </div>
+  );
+}
+
 function About() {
   const card = {background:MD.surfaceCont,boxShadow:elevation(1),borderRadius:MD.radiusMd,padding:"20px 22px"};
   const link = {color:MD.primary,textDecoration:"none"};
@@ -289,6 +320,8 @@ function About() {
           <a href={`mailto:${AUTHOR.email}`} style={link}>{AUTHOR.email}</a>
         </div>
       </div>
+
+      <Notice/>
 
       <div style={{...card,background:SPONSOR.container+"55"}}>
         <div style={{...TYPE.labelSm,color:SPONSOR.tone,marginBottom:8}}>Support the project</div>
@@ -398,7 +431,7 @@ function LoginPage({ onLogin, config }) {
             background:MD.primaryContainer,
             display:"flex",alignItems:"center",justifyContent:"center",
             margin:"0 auto 18px",fontSize:22,fontWeight:700,color:MD.onPrimaryContainer,
-            boxShadow:elevation(2)}}>EG</div>
+            boxShadow:elevation(2)}}><LogoMark size={32}/></div>
           <div style={{...TYPE.titleLg,fontSize:26,color:MD.onSurface}}>EntraGuard</div>
           <div style={{...TYPE.bodySm,color:MD.outline,marginTop:5}}>Azure identity security posture management</div>
         </div>
@@ -506,9 +539,7 @@ function Nav({view, setView, fails, user, onLogout}) {
           <div style={{width:38,height:38,borderRadius:MD.radiusMd,
             background:MD.primaryContainer,
             display:"flex",alignItems:"center",justifyContent:"center",flexShrink:0}}>
-            <svg width="20" height="20" fill="none" stroke={MD.onPrimaryContainer} strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-              <path d="M12 2L2 7l10 5 10-5-10-5z"/><path d="M2 17l10 5 10-5"/><path d="M2 12l10 5 10-5"/>
-            </svg>
+            <LogoMark size={22}/>
           </div>
           <div>
             <div style={{...TYPE.titleSm,color:MD.onSurface}}>EntraGuard</div>
@@ -2112,7 +2143,7 @@ export default function App() {
   const last=runs.find(r=>r.status==="completed")?.completed_at;
 
   const VIEWS={
-    dashboard:<Dashboard findings={findings} runs={runs} impact={impact}/>,
+    dashboard:<><Dashboard findings={findings} runs={runs} impact={impact}/><div style={{marginTop:14}}><Notice/></div></>,
     findings:<Findings findings={findings}/>,
     compliance:<Compliance findings={findings}/>,
     remediation:<Remediation findings={findings}/>,
@@ -2228,7 +2259,7 @@ export default function App() {
               <div style={{width:24,height:24,borderRadius:MD.radiusSm,
                 background:MD.primaryContainer,
                 display:"flex",alignItems:"center",justifyContent:"center",
-                ...TYPE.labelMd,color:MD.onPrimaryContainer}}>EG</div>
+                ...TYPE.labelMd,color:MD.onPrimaryContainer}}><LogoMark size={15}/></div>
               <span style={{...TYPE.labelLg,color:MD.outline,fontWeight:600}}>EntraGuard v{APP_VERSION}</span>
             </div>
             <span style={{color:MD.outlineVar}}>|</span>

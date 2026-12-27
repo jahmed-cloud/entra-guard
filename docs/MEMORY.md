@@ -28,6 +28,8 @@ Decisions that were made, why, and mistakes worth not repeating. Add an entry wh
 | CSP allows `style-src 'unsafe-inline'` | The UI uses React inline styles throughout. Scripts are `'self'` only. |
 | The product is called ISPM (identity security posture management), not CSPM | CSPM means cloud infrastructure posture (storage, networks, VMs), which EntraGuard does not cover. Internal names that still say `cspm` (database name and user, Celery app, the default app registration name `EntraGuard-CSPM`) are left alone because renaming them breaks existing installs. |
 | AI explanation is advisory only | It must never change a finding's status, score or severity. |
+| Images are built once, on GitHub, and copied to Docker Hub | `imagetools create` copies manifests, so GHCR and Docker Hub have the same digests, and Docker Desktop dying mid-push no longer matters. |
+| The notice text exists twice | `Notice()` in `App.tsx` and "Notice" in the README. The maintainer asked for it on 2026-12-28 (fair use of names, contact iam@jahmed.cloud, not actively developed). Change both together. |
 | Telemetry is opt-in | Off in code and compose; the instance id is random, not derived from `SECRET_KEY`. |
 | `kombu==5.4.2` is pinned | `celery==5.4.0` allows kombu 5.7, which rejects `redis==5.0.4`; fresh builds crash-looped. `tests/test_dependencies.py` guards it. |
 | Scheduler has its own Dockerfile | Images up to v2.3.1 built it from the worker Dockerfile, so beat never ran and daily scans never fired. |

@@ -8,4 +8,5 @@ COPY services/assessment-engine/app ./app
 # no root privileges and writes nothing outside /tmp.
 RUN useradd --system --uid 10001 --no-create-home entraguard
 USER 10001
-CMD ["celery", "-A", "app.tasks", "worker", "--loglevel=info", "--concurrency=2"]
+# Parallelism comes from CELERY_CONCURRENCY (default 2), read in tasks.py.
+CMD ["celery", "-A", "app.tasks", "worker", "--loglevel=info"]

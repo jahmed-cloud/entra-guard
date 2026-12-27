@@ -7,7 +7,8 @@ What the project is, how the pieces fit, and where to look. Read this first when
 A free, open-source, self-hosted security posture scanner for Microsoft Entra ID (Azure AD). It reads a tenant's configuration through Microsoft Graph with **read-only** application permissions, runs 122 checks (Conditional Access, MFA, privileged roles/PIM, app registrations and consent, guests, break-glass accounts), and shows findings with remediation steps in a web dashboard. Tenant data stays on the operator's own server.
 
 - Repo: https://github.com/jahmed-cloud/entra-guard (default branch `main`)
-- Images: `jahmed22/entra-guard-{api,worker,scheduler,ui}` on Docker Hub
+- Images: `jahmed22/entra-guard-{api,worker,scheduler,ui}` on Docker Hub, and the same under `ghcr.io/jahmed-cloud/`
+- Status: not under active development (since 2026-12)
 - Author: Junaid Ahmed — https://jahmed.cloud
 
 ## Architecture
@@ -32,6 +33,8 @@ browser ──► ui (nginx :80, published on ${PORT:-3000})
 | `scheduler` | same code as worker | `Dockerfile.scheduler` | Celery beat only |
 | `ui` (`web-ui`) | `services/web-ui/src/App.tsx` | `Dockerfile.web` | Single-file React + Vite, served by nginx (`docker/nginx.conf`) |
 | `postgres`, `redis` | — | official images | On the `internal` network only (no outbound access) |
+
+`deploy/azure` holds the Deploy to Azure template: a VM whose `install.sh` downloads the example compose file from `main` and adds Caddy for HTTPS. The button uses `main`, so a change there is live once merged.
 
 Two compose files: `docker-compose.yml` builds from source; `docker-compose.example.yml` runs the published images and is what the README Quick Start downloads.
 
@@ -66,7 +69,7 @@ Two compose files: `docker-compose.yml` builds from source; `docker-compose.exam
 3. Before the checks, `detect_licences` reads `/subscribedSkus` once (Entra ID P1/P2). A check that raises becomes an `error` result (`error_result`) instead of vanishing. Each result goes through `normalize_result` (valid status/severity/effort, score clamped to 0–10, lists capped), then `apply_scan_context`: a check listed in `LICENCE_REQUIREMENTS` on a tenant without that licence (or whose Graph error is a licence code such as `AadPremiumLicenseRequired`) becomes `not_applicable`; a result carrying `evidence.error` becomes `error` with remediation from `graph_error_help`. Neither ever produces `passed`.
 4. Optional AI phase (`ai_explainer.py`, `ai_agent.py`): adds explanation text and a false-positive hint. Advisory only — never changes status, score or severity.
 5. Findings are inserted; the run is marked `completed` with totals.
-6. The scheduler queues the same task once a day.
+6. The scheduler queues the same task on `SCAN_SCHEDULE_CRON` (UTC, default daily at 06:00).
 
 ## Check contract (`services/assessment-engine/app/tasks.py`)
 

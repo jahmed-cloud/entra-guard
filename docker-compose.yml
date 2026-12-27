@@ -136,6 +136,7 @@ services:
     tmpfs:
       - /tmp
     environment:
+      CELERY_CONCURRENCY: ${CELERY_CONCURRENCY:-2}
       DATABASE_URL: postgresql+psycopg2://${POSTGRES_USER:-cspm_user}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-cspm}
       REDIS_URL: redis://redis:6379/0
       CELERY_BROKER_URL: redis://redis:6379/1
@@ -199,6 +200,7 @@ services:
       - /tmp
 
     environment:
+      SCAN_SCHEDULE_CRON: ${SCAN_SCHEDULE_CRON:-0 6 * * *}
       DATABASE_URL: postgresql+psycopg2://${POSTGRES_USER:-cspm_user}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-cspm}
       REDIS_URL: redis://redis:6379/0
       CELERY_BROKER_URL: redis://redis:6379/1

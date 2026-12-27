@@ -1,6 +1,6 @@
 # Releasing EntraGuard
 
-A release is: a version bump, a merged PR with green CI, four multi-arch images on Docker Hub, and a check that the README Quick Start works with them. Do the steps in order; each one catches a different class of mistake.
+A release is: a version bump, a merged PR with green CI, four multi-arch images on GHCR and Docker Hub, and a check that the README Quick Start works with them. Do the steps in order; each one catches a different class of mistake.
 
 ## 1. Bump the version
 
@@ -10,7 +10,7 @@ The version appears in these places — change all of them together (`X.Y.Z`):
 |---|---|
 | `services/api/app/auth/tracker.py` | `APP_VERSION = "X.Y.Z"` (also the FastAPI version and `/health`) |
 | `services/web-ui/src/App.tsx` | `const APP_VERSION = "X.Y.Z"` (sidebar, login page, footer) |
-| `README.md` | image table tags, `EG_VERSION=vX.Y.Z` example, `VERSION=vX.Y.Z` in the build loop |
+| `README.md` | image table tags, `EG_VERSION=vX.Y.Z` example, the `git tag` example |
 | `.env.example` | the `EG_VERSION` comment |
 | `docker-compose.example.yml` | the `EG_VERSION` comment at the top |
 | `UPGRADE-NOTES.md` | a new section; breaking changes get a "what you might notice" row |
@@ -57,22 +57,27 @@ If the UI changed visibly, retake the README screenshots while the stack is up �
 
 Branch, commit, open a PR, wait for CI (Python tests + web UI build), squash-merge. Commits are single-author with no co-author trailers.
 
-## 5. Build and push the images
+## 5. Publish the images
 
-From `main` at the merged commit, with Docker logged in as `jahmed22`:
+From `main` at the merged commit:
 
 ```bash
-VERSION=vX.Y.Z
-for pair in api:Dockerfile.api worker:Dockerfile.engine scheduler:Dockerfile.scheduler ui:Dockerfile.web; do
-  name=${pair%%:*}; file=${pair#*:}
-  docker buildx build --platform linux/amd64,linux/arm64 -f "$file" \
-    -t "jahmed22/entra-guard-$name:$VERSION" -t "jahmed22/entra-guard-$name:latest" --push .
+git tag vX.Y.Z && git push origin vX.Y.Z
+```
+
+`.github/workflows/release.yml` refuses a tag that doesn't match `APP_VERSION`, runs the tests, builds the four images for amd64 and arm64, and pushes `vX.Y.Z` and `latest` to `ghcr.io/jahmed-cloud/entra-guard-*`.
+
+If the repository has the `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN` secrets it also copies them to Docker Hub. Without them, copy by hand (Docker logged in as `jahmed22`); this copies the manifests, so both registries hold identical digests:
+
+```bash
+for n in api worker scheduler ui; do
+  docker buildx imagetools create -t "jahmed22/entra-guard-$n:vX.Y.Z" -t "jahmed22/entra-guard-$n:latest" \
+    "ghcr.io/jahmed-cloud/entra-guard-$n:vX.Y.Z"
 done
 ```
 
-- Push one image at a time and confirm each before the next; a Docker Desktop restart mid-push leaves nothing published.
 - The scheduler **must** be built from `Dockerfile.scheduler`.
-- The arm64 half is built under emulation and is slow the first time.
+- A GHCR package is private the first time it is published. Make it public once, under GitHub → Packages → the package → Package settings → Change visibility.
 
 ## 6. Verify what was published
 

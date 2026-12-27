@@ -1,5 +1,5 @@
 # ============================================================================
-# EntraGuard — run from the published Docker Hub images (no source needed)
+# EntraGuard — run from the published images (no source needed)
 #
 #   mkdir entra-guard && cd entra-guard
 #   curl -fsSLo docker-compose.yml https://raw.githubusercontent.com/jahmed-cloud/entra-guard/main/docker-compose.example.yml
@@ -9,7 +9,10 @@
 #
 # Images are multi-arch (linux/amd64 + linux/arm64) — Docker picks the right
 # one automatically, so no `platform:` line is needed (Raspberry Pi and Apple
-# Silicon included). Pin a version with EG_VERSION=v2.5.1 in .env.
+# Silicon included). Pin a version with EG_VERSION=v2.6.0 in .env.
+#
+# Images come from Docker Hub. To pull the same images from GitHub's registry
+# instead, set EG_REGISTRY=ghcr.io/jahmed-cloud in .env.
 #
 # Every service reads .env via env_file; the environment: blocks below only
 # set the internal connection strings, which you shouldn't need to change.
@@ -73,7 +76,7 @@ services:
 
   api:
     <<: *hardened-app
-    image: jahmed22/entra-guard-api:${EG_VERSION:-latest}
+    image: ${EG_REGISTRY:-jahmed22}/entra-guard-api:${EG_VERSION:-latest}
     container_name: entra-guard-api
     restart: unless-stopped
     # The dashboard reaches the API through the ui container, so this port is
@@ -103,7 +106,7 @@ services:
 
   worker:
     <<: *hardened-app
-    image: jahmed22/entra-guard-worker:${EG_VERSION:-latest}
+    image: ${EG_REGISTRY:-jahmed22}/entra-guard-worker:${EG_VERSION:-latest}
     container_name: entra-guard-worker
     restart: unless-stopped
     read_only: true
@@ -121,7 +124,7 @@ services:
 
   scheduler:
     <<: *hardened-app
-    image: jahmed22/entra-guard-scheduler:${EG_VERSION:-latest}
+    image: ${EG_REGISTRY:-jahmed22}/entra-guard-scheduler:${EG_VERSION:-latest}
     container_name: entra-guard-scheduler
     restart: unless-stopped
     read_only: true
@@ -139,7 +142,7 @@ services:
 
   ui:
     <<: *hardened
-    image: jahmed22/entra-guard-ui:${EG_VERSION:-latest}
+    image: ${EG_REGISTRY:-jahmed22}/entra-guard-ui:${EG_VERSION:-latest}
     container_name: entra-guard-ui
     restart: unless-stopped
     ports:
